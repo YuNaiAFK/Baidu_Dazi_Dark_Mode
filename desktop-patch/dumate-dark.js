@@ -187,11 +187,38 @@
   var mediaCache = null;
   var diagRows = [];
 
+  /* 祖先链上如果有我们自己的二次反转（图片/画布/内嵌页），里面的文字屏幕极性是反的：
+     写「亮」反而变暗。诊断与修正都必须知道这件事。 */
+  function invertedAncestor(el) {
+    var node = el.parentElement;
+    var hops = 0;
+    while (node && hops < 10) {
+      if (node === document.body || node === document.documentElement) return null;
+      var cs;
+      try { cs = getComputedStyle(node); } catch (e) { return null; }
+      var f = cs.filter;
+      if (f && f !== 'none' && String(f).indexOf('invert') >= 0) return node;
+      node = node.parentElement;
+      hops++;
+    }
+    return null;
+  }
+
   function diag(kind, el, extra) {
-    if (diagRows.length >= 60) return;
+    if (diagRows.length >= 100) return;
     var cs = null;
     try { cs = getComputedStyle(el); } catch (e) {}
     var cls = typeof el.className === 'string' ? el.className : '';
+    var txt = '';
+    var rect = null;
+    var inv = '';
+    try {
+      txt = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 26);
+      var rc = el.getBoundingClientRect();
+      rect = [Math.round(rc.left), Math.round(rc.top), Math.round(rc.width), Math.round(rc.height)];
+      var anc = invertedAncestor(el);
+      if (anc) inv = anc.tagName + '.' + (typeof anc.className === 'string' ? anc.className : '').slice(0, 30);
+    } catch (e) {}
     diagRows.push({
       k: kind,
       t: el.tagName + (el.id ? '#' + el.id : ''),
@@ -200,7 +227,11 @@
       col: cs ? cs.color : '',
       bgc: cs ? cs.backgroundColor : '',
       bgi: cs ? String(cs.backgroundImage).slice(0, 46) : '',
-      x: extra || ''
+      x: extra || '',
+      tx: txt,
+      r: rect,
+      inv: inv,
+      ifr: (window.top !== window) ? 1 : 0
     });
   }
 
@@ -340,6 +371,17 @@
   var INK_DARK = [14, 17, 22];
   var INK_LIGHT = [242, 244, 247];
 
+  /* 统一出口：wantLightOnScreen = 屏幕上希望是亮字。
+     处在二次反转容器里时极性要翻过来，否则越写越暗。 */
+  function paint(el, wantLightOnScreen) {
+    var flipped = !!invertedAncestor(el);
+    var target = flipped
+      ? (wantLightOnScreen ? INK_LIGHT : INK_DARK)
+      : (wantLightOnScreen ? INK_DARK : INK_LIGHT);
+    setTextColor(el, target);
+    diag('paint', el, (wantLightOnScreen ? 'want-light' : 'want-dark') + ' flipped=' + flipped);
+  }
+
   function inspect(el) {
     var tag = el.tagName;
     if (tag === 'IMG' || tag === 'CANVAS') { classifyMedia(el); return; }
@@ -366,25 +408,26 @@
     var imgBacked = !bg.solid || !!bg.imageBg || coveredByMedia(el);
 
     if (!imgBacked) {
-      if (ratio >= 3) return;
+      if (ratio >= 3) {
+        /* 算出「可读」但渲染色明显偏暗：底色被浮层/图片遮住测错了，记下来备查 */
+        if (relLum(fgMix) < 0.45) diag('skip-read', el, 'ratio=' + ratio.toFixed(2) + ' fg=' + relLum(fgMix).toFixed(2));
+        return;
+      }
       /* 底可测时才分极性，且只有底明显偏亮才把字写浅；
          其余一律写深（屏幕上变亮）。阈值取 0.5，避免把中灰底上的字写浅后反而变暗。 */
-      setTextColor(el, relLum(bg.rgb) < 0.5 ? INK_DARK : INK_LIGHT);
-      diag('text-solid', el, 'ratio=' + ratio.toFixed(2) + ' bglum=' + relLum(bg.rgb).toFixed(2));
+      paint(el, relLum(bg.rgb) < 0.5);
       return;
     }
 
     /* 底是图片/渐变/被媒体覆盖：已是暗字（深色模式下必然糊在图上）就翻成亮字 */
     if (inkDim) {
-      setTextColor(el, INK_DARK);
-      diag('text-img', el, 'ratio=' + ratio.toFixed(2));
+      paint(el, true);
       return;
     }
 
     /* 大字号仍看不清的，一律翻亮（标题类元素宁可亮也不要糊在同色底上） */
     if (fs >= 28 && ratio < 3) {
-      setTextColor(el, INK_DARK);
-      diag('text-big', el, 'ratio=' + ratio.toFixed(2));
+      paint(el, true);
     }
   }
 
@@ -433,6 +476,18 @@
         running = false;
         bgCache = null;
         mediaCache = null;
+        /* 文档级统计：扫描面有多大、有没有需要另行处理的内嵌文档 */
+        try {
+          diag('doc', document.body, 'els=' + els.length
+            + ' iframes=' + document.querySelectorAll('iframe').length
+            + ' webviews=' + document.querySelectorAll('webview').length
+            + ' canvases=' + document.querySelectorAll('canvas').length
+            + ' imgs=' + document.querySelectorAll('img').length);
+          var frames = document.querySelectorAll('iframe,webview');
+          for (var q = 0; q < frames.length && q < 4; q++) {
+            diag('frame', frames[q], String(frames[q].getAttribute('src') || '').slice(0, 90));
+          }
+        } catch (e) {}
         flushDiag();
       }
     }
