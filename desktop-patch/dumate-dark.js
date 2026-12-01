@@ -233,7 +233,7 @@
   }
 
   function diag(kind, el, extra) {
-    if (diagRows.length >= 100) return;
+    if (diagRows.length >= 160) return;
     var cs = null;
     try { cs = getComputedStyle(el); } catch (e) {}
     var cls = typeof el.className === 'string' ? el.className : '';
@@ -268,8 +268,8 @@
      外部读不出来。每 5 条一片，key 固定 dm-dg0…dm-dg15。 */
   function flushDiag() {
     try {
-      for (var s = 0; s < 16; s++) localStorage.removeItem('dm-dg' + s);
-      var chunk = 5;
+      for (var s = 0; s < 40; s++) localStorage.removeItem('dm-dg' + s);
+      var chunk = 4;
       for (var c = 0; c * chunk < diagRows.length; c++) {
         localStorage.setItem('dm-dg' + c, JSON.stringify(diagRows.slice(c * chunk, c * chunk + chunk)));
       }
@@ -371,18 +371,26 @@
       color: el.style.getPropertyValue('color'),
       colorPrio: el.style.getPropertyPriority('color'),
       tf: el.style.getPropertyValue('-webkit-text-fill-color'),
-      tfPrio: el.style.getPropertyPriority('-webkit-text-fill-color')
+      tfPrio: el.style.getPropertyPriority('-webkit-text-fill-color'),
+      sh: el.style.getPropertyValue('text-shadow'),
+      shPrio: el.style.getPropertyPriority('text-shadow')
     };
     try { Object.defineProperty(el, '__dmPrev', { value: prev, configurable: true, writable: true }); }
     catch (e) { el.__dmPrev = prev; }
     return prev;
   }
 
-  function setTextColor(el, rgb) {
+  function setTextColor(el, rgb, halo, flipped) {
     rememberStyle(el);
     var v = css(rgb);
     el.style.setProperty('color', v, 'important');
     el.style.setProperty('-webkit-text-fill-color', v, 'important');
+    /* 底是图片/渐变时测不出颜色，光靠换色可能还是糊：给字加一圈「屏幕上为深色」
+       的光晕。CSS 里要写浅色，经过反色才是深色；偶数层反转（屏幕=原色）时反过来。 */
+    if (halo) {
+      var h = flipped ? 'rgba(0,0,0,.85)' : 'rgba(255,255,255,.9)';
+      el.style.setProperty('text-shadow', '0 0 3px ' + h + ', 0 0 9px ' + h, 'important');
+    }
     el.setAttribute(FIX_ATTR, '1');
   }
 
@@ -396,9 +404,12 @@
         else el.style.removeProperty('color');
         if (prev.tf) el.style.setProperty('-webkit-text-fill-color', prev.tf, prev.tfPrio);
         else el.style.removeProperty('-webkit-text-fill-color');
+        if (prev.sh) el.style.setProperty('text-shadow', prev.sh, prev.shPrio);
+        else el.style.removeProperty('text-shadow');
       } else {
         el.style.removeProperty('color');
         el.style.removeProperty('-webkit-text-fill-color');
+        el.style.removeProperty('text-shadow');
       }
       el.removeAttribute(FIX_ATTR);
     }
@@ -410,16 +421,42 @@
 
   /* 统一出口：wantLightOnScreen = 屏幕上希望是亮字。
      处在二次反转容器里时极性要翻过来，否则越写越暗。 */
-  function paint(el, wantLightOnScreen, depth) {
+  var painted = 0, retried = 0, gaveup = 0;
+
+  function paint(el, wantLightOnScreen, depth, halo, lum) {
     var d = depth || invertDepth(el);
     var flipped = (d % 2 === 0); /* 偶数层反转 = 屏幕上是原色，极性要翻 */
     var target = flipped
       ? (wantLightOnScreen ? INK_LIGHT : INK_DARK)
       : (wantLightOnScreen ? INK_DARK : INK_LIGHT);
-    setTextColor(el, target);
+    setTextColor(el, target, halo, flipped);
     el.setAttribute('data-dm-ink', (target === INK_DARK) ? 'dark' : 'light');
     el.setAttribute('data-dm-try', '1');
-    diag('paint', el, (wantLightOnScreen ? 'want-light' : 'want-dark') + ' flipped=' + flipped + ' depth=' + d);
+    painted++;
+    diag('paint', el, (wantLightOnScreen ? 'want-light' : 'want-dark') + ' flipped=' + flipped
+      + ' depth=' + d + ' lum=' + (typeof lum === 'number' ? lum.toFixed(2) : '-')
+      + (halo ? ' halo=1' : ''));
+  }
+
+  /* 修过但仍不达标的元素：翻转一次极性再写（最多 3 次），靠实测收敛，
+     不依赖对滤镜层数的推断。 */
+  function applyFix(el, wantLight, depth, halo, lum) {
+    if (!el.hasAttribute(FIX_ATTR)) { paint(el, wantLight, depth, halo, lum); return; }
+    var tried = parseInt(el.getAttribute('data-dm-try') || '1', 10);
+    if (!(tried >= 1)) tried = 1;
+    if (tried >= 3) {
+      gaveup++;
+      diag('giveup', el, 'n=' + tried + ' lum=' + (lum || 0).toFixed(2));
+      return;
+    }
+    var lastInk = el.getAttribute('data-dm-ink') || 'dark';
+    var flipTo = (lastInk === 'dark') ? INK_LIGHT : INK_DARK;
+    var fd = depth || invertDepth(el);
+    setTextColor(el, flipTo, true, (fd % 2 === 0));
+    el.setAttribute('data-dm-ink', (lastInk === 'dark') ? 'light' : 'dark');
+    el.setAttribute('data-dm-try', String(tried + 1));
+    retried++;
+    diag('retry', el, 'n=' + tried + ' from=' + lastInk + ' lum=' + (lum || 0).toFixed(2) + ' depth=' + depth);
   }
 
   function inspect(el) {
@@ -444,45 +481,39 @@
     var aEff = fg[3] * opacityChain(el);
     var fgMix = over(screenColor(fg, depth), bgr, aEff);
     var ratio = contrastRatio(fgMix, bgr);
-    var inkDim = relLum(fgMix) < 0.42;
+    var fgLum = relLum(fgMix);
+    var bgLum = relLum(bgr);
 
-    /* 已修过的元素：复测屏幕上到底亮没亮。还暗就翻转极性再写一次，
-       最多 3 次——不依赖我对滤镜层数的推断，靠实测收敛。 */
-    if (el.hasAttribute(FIX_ATTR)) {
-      if (relLum(fgMix) >= 0.42) return;
-      var tried = parseInt(el.getAttribute('data-dm-try') || '1', 10);
-      if (!(tried >= 1)) tried = 1;
-      if (tried >= 3) {
-        diag('giveup', el, 'n=' + tried + ' lum=' + relLum(fgMix).toFixed(2));
-        return;
-      }
-      var lastInk = el.getAttribute('data-dm-ink') || 'dark';
-      var flipTo = (lastInk === 'dark') ? INK_LIGHT : INK_DARK;
-      setTextColor(el, flipTo);
-      el.setAttribute('data-dm-ink', (lastInk === 'dark') ? 'light' : 'dark');
-      el.setAttribute('data-dm-try', String(tried + 1));
-      diag('retry', el, 'n=' + tried + ' from=' + lastInk + ' lum=' + relLum(fgMix).toFixed(2) + ' depth=' + depth);
-      return;
-    }
+    /* 判据：暗底看「字本身够不够亮」（≥0.55，黑底约 10:1），亮底看对比度。
+       之前 0.18 这种中灰字被算成 4.67:1「可读」而跳过，屏幕上就是灰蒙蒙一片——
+       用户说的「不亮」正是这一类。只提亮、不变暗。 */
+    var FLOOR = 0.55;
 
     /* 底色可不可信：不仅要「摸到不透明层」，还要它紧贴元素（jump<=2）。
-       如果只能一路摸到 body，说明中间可能有绝对定位的图片/浮层盖着，
-       这时按它算出来的对比度会把「暗字压深底」误判成可读。 */
+       只能一路摸到 body 时，中间可能有绝对定位的图片/浮层盖着。 */
     var trustBg = bg.solid && bg.jump <= 2 && !bg.imageBg && !coveredByMedia(el);
 
-    if (trustBg) {
-      if (ratio >= 3) return;
-      /* 底显著偏亮才把字写浅，其余一律写深（屏幕上变亮） */
-      paint(el, relLum(bgr) < 0.5, depth);
+    if (el.hasAttribute(FIX_ATTR)) {
+      var okFixed = trustBg
+        ? (bgLum < 0.18 ? (fgLum >= FLOOR && ratio >= 3) : (ratio >= 3))
+        : (fgLum >= FLOOR || fgLum <= 0.22);
+      if (okFixed) return;
+      applyFix(el, bgLum < 0.18, depth, !trustBg, fgLum);
       return;
     }
 
-    /* 底不可信：屏幕渲染色偏暗就翻亮，不再相信 ratio */
-    if (inkDim) {
-      paint(el, true, depth);
+    if (trustBg) {
+      var needLight = bgLum < 0.18;   /* 屏幕底够暗才写成亮字 */
+      var ok = needLight ? (fgLum >= FLOOR && ratio >= 3) : (ratio >= 3);
+      if (ok) return;
+      paint(el, needLight, depth, false, fgLum);
       return;
     }
-    if (fs >= 28 && ratio < 3) paint(el, true, depth);
+
+    /* 底测不出来（图片/渐变/浮层盖住）：大标题、中灰字一律写成亮字 + 反向光晕，
+       无论底图深浅都看得见；已经很暗（在浅景图上）或已经够亮的不动。 */
+    if (fs >= 28) { paint(el, true, depth, true, fgLum); return; }
+    if (fgLum >= 0.22 && fgLum < FLOOR) paint(el, true, depth, true, fgLum);
   }
 
   /* ------------------------------------------------------------------ *
@@ -512,6 +543,7 @@
     bgCache = new Map();
     mediaCache = new Map();
     diagRows = [];
+    painted = 0; retried = 0; gaveup = 0;
     var els = collectAll(document.body, []);
     if (!els || !els.length) { bgCache = null; mediaCache = null; return; }
 
@@ -534,7 +566,8 @@
         mediaCache = null;
         /* 文档级统计：扫描面有多大、有没有需要另行处理的内嵌文档 */
         try {
-          diag('doc', document.body, 'els=' + els.length
+          diag('doc', document.body, 'paint=' + painted + ' retry=' + retried + ' giveup=' + gaveup
+            + ' els=' + els.length
             + ' iframes=' + document.querySelectorAll('iframe').length
             + ' webviews=' + document.querySelectorAll('webview').length
             + ' canvases=' + document.querySelectorAll('canvas').length
@@ -642,7 +675,9 @@
     /* 一启动就落一条探针：用来区分「脚本没加载」和「加载了但扫描没跑完」 */
     try {
       diagRows = [];
-      diag('boot', document.body, 'v8 ' + (new Date()).toTimeString().slice(0, 8));
+      diag('boot', document.body, 'v10 ' + (new Date()).toTimeString().slice(0, 8)
+        + ' root=' + document.documentElement.className
+        + ' bodyFilter=' + String(getComputedStyle(document.body).filter || '').slice(0, 24));
       flushDiag();
     } catch (e) {}
     window.addEventListener('load', function () { queue(200); });
