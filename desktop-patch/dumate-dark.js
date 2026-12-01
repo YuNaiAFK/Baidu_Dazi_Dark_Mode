@@ -115,6 +115,14 @@
     return 'rgb(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ')';
   }
 
+  /* 按「实际反转层数」把原始色换算成屏幕色。
+     body 上是 1 层（invert + hue-rotate(180)），祖先再有我们自己的二次反转就变 2 层，
+     两层等于没反转（hue 也转了 360），所以偶数层直接返回原色。 */
+  function screenColor(c, depth) {
+    if (depth % 2 === 0) return [clamp(c[0]), clamp(c[1]), clamp(c[2])];
+    return render(c);
+  }
+
   /* ------------------------------------------------------------------ *
    * 2. 背景 / 透明度回溯
    * ------------------------------------------------------------------ */
@@ -152,7 +160,8 @@
       base = over(layers[i], base, layers[i][3]);
     }
 
-    var info = { rgb: render(base), solid: solid, imageBg: imageBg };
+    /* 存「原始合成色」，由调用方按该元素的实际反转层数换算成屏幕色 */
+    var info = { base: base, solid: solid, imageBg: imageBg };
     if (bgCache) bgCache.set(el, info);
     return info;
   }
@@ -189,6 +198,23 @@
 
   /* 祖先链上如果有我们自己的二次反转（图片/画布/内嵌页），里面的文字屏幕极性是反的：
      写「亮」反而变暗。诊断与修正都必须知道这件事。 */
+  /* 反转层数：body 的全局反色算 1 层，祖先再带 filter:invert 就加一层 */
+  function invertDepth(el) {
+    var d = 1;
+    var node = el.parentElement;
+    var hops = 0;
+    while (node && hops < 12) {
+      if (node === document.body || node === document.documentElement) break;
+      var cs;
+      try { cs = getComputedStyle(node); } catch (e) { break; }
+      var f = cs.filter;
+      if (f && f !== 'none' && String(f).indexOf('invert') >= 0) d++;
+      node = node.parentElement;
+      hops++;
+    }
+    return d;
+  }
+
   function invertedAncestor(el) {
     var node = el.parentElement;
     var hops = 0;
@@ -231,12 +257,21 @@
       tx: txt,
       r: rect,
       inv: inv,
+      d: invertDepth(el),
       ifr: (window.top !== window) ? 1 : 0
     });
   }
 
+  /* 诊断必须小片写：localStorage 里超过约 4KB 的值会被 snappy 压缩，
+     外部读不出来。每 5 条一片，key 固定 dm-dg0…dm-dg15。 */
   function flushDiag() {
-    try { localStorage.setItem('dm-diag-v6', JSON.stringify(diagRows)); } catch (e) {}
+    try {
+      for (var s = 0; s < 16; s++) localStorage.removeItem('dm-dg' + s);
+      var chunk = 5;
+      for (var c = 0; c * chunk < diagRows.length; c++) {
+        localStorage.setItem('dm-dg' + c, JSON.stringify(diagRows.slice(c * chunk, c * chunk + chunk)));
+      }
+    } catch (e) {}
   }
 
   function classifyMedia(el) {
@@ -373,13 +408,14 @@
 
   /* 统一出口：wantLightOnScreen = 屏幕上希望是亮字。
      处在二次反转容器里时极性要翻过来，否则越写越暗。 */
-  function paint(el, wantLightOnScreen) {
-    var flipped = !!invertedAncestor(el);
+  function paint(el, wantLightOnScreen, depth) {
+    var d = depth || invertDepth(el);
+    var flipped = (d % 2 === 0); /* 偶数层反转 = 屏幕上是原色，极性要翻 */
     var target = flipped
       ? (wantLightOnScreen ? INK_LIGHT : INK_DARK)
       : (wantLightOnScreen ? INK_DARK : INK_LIGHT);
     setTextColor(el, target);
-    diag('paint', el, (wantLightOnScreen ? 'want-light' : 'want-dark') + ' flipped=' + flipped);
+    diag('paint', el, (wantLightOnScreen ? 'want-light' : 'want-dark') + ' flipped=' + flipped + ' depth=' + d);
   }
 
   function inspect(el) {
@@ -398,10 +434,12 @@
     if (!fg) return;
 
     var fs = parseFloat(cs.fontSize) || 14;
+    var depth = invertDepth(el);
     var bg = bgInfoOf(el);
+    var bgr = screenColor(bg.base, depth);
     var aEff = fg[3] * opacityChain(el);
-    var fgMix = over(render(fg), bg.rgb, aEff);
-    var ratio = contrastRatio(fgMix, bg.rgb);
+    var fgMix = over(screenColor(fg, depth), bgr, aEff);
+    var ratio = contrastRatio(fgMix, bgr);
     var inkDim = relLum(fgMix) < 0.35;
     /* 底色能不能测：测不出（图片/渐变/浮在图上的文字）就不能用 body 假设
        去判「可读」，只看当前渲染色暗不暗 */
@@ -415,19 +453,19 @@
       }
       /* 底可测时才分极性，且只有底明显偏亮才把字写浅；
          其余一律写深（屏幕上变亮）。阈值取 0.5，避免把中灰底上的字写浅后反而变暗。 */
-      paint(el, relLum(bg.rgb) < 0.5);
+      paint(el, relLum(bgr) < 0.5, depth);
       return;
     }
 
     /* 底是图片/渐变/被媒体覆盖：已是暗字（深色模式下必然糊在图上）就翻成亮字 */
     if (inkDim) {
-      paint(el, true);
+      paint(el, true, depth);
       return;
     }
 
     /* 大字号仍看不清的，一律翻亮（标题类元素宁可亮也不要糊在同色底上） */
     if (fs >= 28 && ratio < 3) {
-      paint(el, true);
+      paint(el, true, depth);
     }
   }
 
@@ -471,7 +509,9 @@
         try { inspect(els[i]); } catch (e) { /* 单节点异常不影响整轮 */ }
       }
       if (i < els.length) {
-        requestAnimationFrame(step);
+        /* 用 setTimeout 而不是 requestAnimationFrame：rAF 在窗口不在前台、
+           被遮挡或最小化时会挂起，整轮扫描会停在中途，一个字都不修。 */
+        setTimeout(step, 0);
       } else {
         running = false;
         bgCache = null;
@@ -491,7 +531,7 @@
         flushDiag();
       }
     }
-    requestAnimationFrame(step);
+    setTimeout(step, 0);
   }
 
   function queue(delay) {
@@ -583,6 +623,12 @@
     document.body.appendChild(btn);
     apply();
     watch();
+    /* 一启动就落一条探针：用来区分「脚本没加载」和「加载了但扫描没跑完」 */
+    try {
+      diagRows = [];
+      diag('boot', document.body, 'v8 ' + (new Date()).toTimeString().slice(0, 8));
+      flushDiag();
+    } catch (e) {}
     window.addEventListener('load', function () { queue(200); });
   }
 
