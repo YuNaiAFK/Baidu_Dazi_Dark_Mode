@@ -1,204 +1,236 @@
 # dumate-dark-mode
 
-百度搭子风格的深色模式插件。给 Web 应用提供**一套主题令牌 + 模式切换逻辑 + 一个开箱可用的设置面板**，零依赖、单文件、原生 JS。
-
-它负责「主题怎么算、怎么存、怎么切」；界面长什么样由你的应用决定 —— 把颜色换成 `var(--dm-*)` 就能吃到深色。
+**桌面客户端深色模式套件。** 面向 Web 技术栈的桌面客户端（Electron / Tauri）——渲染层主题令牌 + 开箱可用的设置面板 + 主进程原生主题同步 + 标题栏配色 + 无白闪启动。零构建、零运行时依赖，也能直接在浏览器里用。
 
 ```
 dumate-dark-mode/
-├── dark-mode.js   # 插件本体（约 900 行，含样式、面板、逻辑）
-├── demo.html      # 完整演示：模拟搭子界面 + 组件体检
+├── dark-mode.js            # 渲染层插件：令牌 / 四模式 / 面板 / 持久化（约 900 行）
+├── desktop-bridge.js       # 渲染层 ↔ 主进程的桥（防回环）
+├── demo.html               # 离线可打开的演示：模拟客户端界面 + 组件体检
+├── electron/
+│   ├── dark-mode-main.js   # 主进程模块：nativeTheme / 窗口底色 / 标题栏 / IPC / 定时
+│   ├── preload.js          # contextBridge 只暴露 get / set / toggle / onChanged
+│   └── example-main.js     # 完整可参照的 main.js（无白闪启动顺序）
+├── tauri/
+│   └── tauri-theme.js      # Tauri 2.x 窗口原生主题同步
 └── README.md
 ```
 
 ---
 
-## 1. 三步接入
+## 1. 为什么桌面端不能只改 CSS
 
-```html
-<!-- ① head 里尽早加载，并先落一次主题，避免首屏闪白 -->
-<script src="dark-mode.js"></script>
-<script>DumateDarkMode.preflight();</script>
+浏览器里换深色只是换颜色；桌面客户端里，用户看到的是**三层东西**，少同步一层就会露馅：
 
-<!-- ② 你的样式里把颜色换成令牌 -->
-<style>
-  body { background: var(--dm-bg); color: var(--dm-fg); }
-  .card { background: var(--dm-surface); border: 1px solid var(--dm-border); }
-</style>
+| 层 | 谁负责 | 不同步的后果 |
+|---|---|---|
+| 窗口底色 / 标题栏 | Electron `BrowserWindow` + `titleBarOverlay`，Tauri 窗口主题 | 内容深了，标题栏还是白的一条；或启动瞬间白闪 |
+| 原生 UI（菜单栏、右键菜单、系统对话框、滚动条、日期选择器） | `nativeTheme.themeSource` | 界面全黑，右键菜单蹦出来一个纯白的 |
+| 页面内容 | 渲染层 CSS 令牌 | —— 这一层才是纯前端能搞定的部分 |
 
-<!-- ③ body 末尾初始化 -->
-<script>
-  const dm = DumateDarkMode.init({
-    mode: 'system',      // light | dark | system | schedule
-    preset: 'graphite',  // graphite | oled | midnight | violet
-    accent: 'blue'       // blue | cyan | green | violet | pink | amber
-  });
-</script>
-```
-
-初始化后右下角会出现悬浮按钮，点开就是设置面板：模式、定时时段、四套深色配色、六种强调色、亮度/对比度/护眼微调、三个高级开关、重置与复制配置。所有设置写进 `localStorage`，刷新后保留。
-
-不想用自带面板就传 `panel: false`，只把 `dm` 当你自己的设置 UI 的数据源（配合 `subscribe`）。
+所以这个套件的重点不是「再写一套深色 CSS」，而是**让这三层始终同源**：用户在面板里点一次，落盘一次，`nativeTheme` 变一次，标题栏刷一次，所有窗口广播一次。
 
 ---
 
-## 2. 为什么不会闪白
+## 2. Electron 接入（5 步）
 
-`preflight()` 在首屏绘制前读一次已存配置，直接把 `data-dm-theme` / `data-dm-preset` 写到 `<html>` 上，CSS 令牌立刻生效。
+### ① 放置文件
+
+把 `dark-mode.js`、`desktop-bridge.js` 放进渲染层资源目录，`electron/*` 放进主进程目录。
+
+### ② 主进程创建模块
+
+```js
+const { app, ipcMain, nativeTheme, BrowserWindow } = require('electron');
+const { createDesktopDarkMode } = require('./electron/dark-mode-main');
+
+const ddm = createDesktopDarkMode({ app, ipcMain, nativeTheme, BrowserWindow });
+
+app.whenReady().then(() => {
+  ddm.attach();           // 注册 IPC + 监听系统主题，并按存档先落一次主题
+  createWindow();
+});
+```
+
+### ③ 建窗时消费主题（这一步决定有没有白闪）
+
+```js
+const win = new BrowserWindow({
+  width: 1180, height: 780,
+  show: false,                                   // 先不显示
+  backgroundColor: ddm.getWindowBackground(),    // 首帧就是深色
+  titleBarStyle: 'hidden',
+  titleBarOverlay: ddm.getTitleBarOverlay(),     // { color, symbolColor, height }
+  webPreferences: {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    nodeIntegration: false
+  }
+});
+
+ddm.attachWindow(win);                           // 窗口创建后立刻对齐底色
+win.once('ready-to-show', () => win.show());     // 渲染完成再露脸
+```
+
+### ④ 渲染进程接桥
 
 ```html
 <script src="dark-mode.js"></script>
-<script>DumateDarkMode.preflight();</script>
-```
-
-两个脚本放在 `<head>` 里、不要加 `defer`。如果你走打包器、没办法在 head 里同步执行，用一个内联小脚本顶上：
-
-```html
+<script src="desktop-bridge.js"></script>
 <script>
-try {
-  var c = JSON.parse(localStorage.getItem('dumate-dark-mode') || '{}');
-  var dark = c.mode === 'dark' ||
-    (c.mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
-  if (dark) document.documentElement.setAttribute('data-dm-theme', 'dark');
-} catch (e) {}
+  DumateDarkMode.preflight();                       // 防白闪，越早越好
+  const dm = DumateDarkMode.init({ mode: 'system' });
+  DumateDarkBridge.attachRenderer(dm, window.desktopTheme);
 </script>
 ```
 
+### ⑤ 自定义标题栏（可选）
+
+如果 `titleBarStyle: 'hidden'` 且自己画标题栏，记得给拖拽区：
+
+```css
+.titlebar { -webkit-app-region: drag; }
+.titlebar button { -webkit-app-region: no-drag; }
+```
+
+标题栏底色用 `var(--dm-bg-sidebar)`，和 `titleBarOverlay.color` 会自然对齐（两边的取值表在 `electron/dark-mode-main.js` 的 `CHROME_*` 常量里）。
+
 ---
 
-## 3. API
+## 3. Tauri 接入
+
+```js
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { createTauriThemeSync } from './tauri/tauri-theme.js';
+
+const sync = createTauriThemeSync(getCurrentWindow);
+const dm = DumateDarkMode.init({ mode: 'system' });
+
+sync.apply(dm.getTheme());                  // 启动先同步一次
+dm.subscribe(({ theme }) => sync.apply(theme));
+```
+
+`tauri.conf.json` 里给窗口指定 `"theme": "Dark"` 可让首帧就是深色；Windows 上要自定义标题栏配色需 `"decorations": false` 并自绘标题栏。
+
+> Tauri 部分为 API 调用片段（v2.x），本机没有 Tauri 运行时，未做实际编译验证；Electron 部分则有 mock 行为测试覆盖（见第 9 节）。
+
+---
+
+## 4. 无白闪启动顺序
+
+顺序错了就会出现「先白一下再变黑」，这是桌面深色最常见的翻车点。正确的五个动作：
+
+1. `BrowserWindow.backgroundColor = ddm.getWindowBackground()` —— 窗口还没画内容时，用这个色兜底
+2. `show: false` + `ready-to-show` 后再 `show()` —— 不给"空白窗口"露脸的机会
+3. 渲染层 `head` 里同步执行 `DumateDarkMode.preflight()` —— 首屏绘制前就把 `data-dm-theme` 落到 `<html>`
+4. `attachRenderer` 拉主进程存档 —— 用户在另一台设备/上次会话设的深色，开机即生效
+5. 自定义标题栏用 `var(--dm-bg-sidebar)`，且与 `titleBarOverlay.color` 取同一个值
+
+---
+
+## 5. 渲染层 API
 
 `DumateDarkMode.init(options)` 返回实例，重复调用返回同一个实例。
-
-### init 选项
 
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `mode` | `'light'\|'dark'\|'system'\|'schedule'` | `'system'` | 初始模式 |
-| `preset` | 预设 id | `'graphite'` | 深色配色 |
-| `accent` | 强调色 id | `'blue'` | 按钮、链接、选中态 |
-| `brightness` | `0.8`–`1.2` | `1` | 亮度 |
-| `contrast` | `0.9`–`1.3` | `1` | 对比度 |
-| `warmth` | `0`–`0.4` | `0` | 护眼暖色遮罩 |
-| `schedule` | `{start,end}` | `19:00`/`07:00` | 定时模式时段，支持跨零点 |
-| `sidebarDeep` | boolean | `true` | 侧栏加深一档 |
-| `dimMedia` | boolean | `true` | 深色下图片/视频降亮 |
-| `boostText` | boolean | `true` | 深色下提高次要文字对比度 |
+| `preset` | `'graphite'\|'oled'\|'midnight'\|'violet'` | `'graphite'` | 深色配色 |
+| `accent` | `'blue'\|'cyan'\|'green'\|'violet'\|'pink'\|'amber'` | `'blue'` | 强调色 |
+| `brightness` / `contrast` / `warmth` | `0.8–1.2` / `0.9–1.3` / `0–0.4` | `1` / `1` / `0` | 显示微调 |
+| `schedule` | `{start,end}` | `19:00`/`07:00` | 定时时段，支持跨零点 |
+| `sidebarDeep` / `dimMedia` / `boostText` | boolean | `true` | 三个高级开关 |
 | `panel` | boolean | `true` | 是否挂载自带面板 |
-| `persist` | boolean | `true` | 是否读写 localStorage |
-| `storageKey` | string | `'dumate-dark-mode'` | 存储键名 |
-| `target` | Element | `document.documentElement` | 令牌挂载节点 |
-| `adjustTarget` | Element \| false | `document.body` | 亮度/对比度滤镜作用节点，`false` 关闭滤镜 |
+| `persist` | boolean | `true` | 是否写 `localStorage`（接了 Electron 桥后可交给主进程） |
+| `adjustTarget` | Element \| false | `document.body` | 亮度/对比度滤镜作用节点 |
 
-也可以整体传 `config: {...}`，等价于逐项传。
+实例方法：`setMode` `setPreset` `setAccent` `setAdjust(key,value)` `setSchedule(part,hhmm)` `setToggle(key,bool)` `setConfig(patch)` `reset()` `getConfig()` `getTheme()` `subscribe(fn)` `apply()` `openPanel()` `closePanel()` `togglePanel()` `destroy()`。
 
-### 实例方法
+全局：`DumateDarkMode.preflight()`、`.util`（`resolveTheme` `inWindow` `contrastRatio` `hexToRgb` `pickOnColor`）、事件 `dmdarkmode:change`（`detail = {theme, config}`）。
+
+---
+
+## 6. 主进程 API
 
 | 方法 | 说明 |
 |---|---|
-| `setMode(mode)` | 切模式 |
-| `setPreset(id)` / `setAccent(id)` | 切配色 / 强调色 |
-| `setAdjust(key, value)` | `brightness` \| `contrast` \| `warmth`，值会被 clamp |
-| `setSchedule(part, hhmm)` | `'start'` 或 `'end'` |
-| `setToggle(key, bool)` | 三个高级开关 |
-| `setConfig(patch)` | 批量改 |
-| `reset()` | 回到初始/默认配置 |
-| `getConfig()` / `getTheme()` | 读当前配置 / 当前生效主题（`light`\|`dark`） |
-| `subscribe(fn)` | 订阅主题变化，返回取消函数；回调收到 `{theme, config}` |
-| `apply()` | 手动重算并落盘 |
-| `openPanel()` / `closePanel()` / `togglePanel()` | 控制面板 |
-| `destroy()` | 卸载面板、监听、滤镜，清掉属性 |
+| `attach()` | 注册 IPC、监听 `nativeTheme.updated`，并按存档应用一次主题 |
+| `attachWindow(win)` | 新窗口创建后调用，刷底色与标题栏，并在 `closed` 时自动解绑 |
+| `setConfig(patch)` | 合并式更新 → 落盘 → 应用 → 广播 |
+| `toggle()` | 深/浅互切（托盘菜单、全局快捷键用） |
+| `refresh()` | 手动重算（如系统休眠恢复后） |
+| `getWindowBackground()` / `getTitleBarOverlay()` | 建窗前取色，防白闪 |
+| `getConfig()` / `getTheme()` / `getState()` | 读当前状态 |
+| `dispose()` | 退出前清理定时器与窗口引用 |
 
-### 全局
+IPC 通道：`ddm:get`（invoke）、`ddm:set`（send）、`ddm:toggle`（invoke）、`ddm:changed`（主进程 → 所有窗口广播）。
 
-| 名称 | 说明 |
-|---|---|
-| `DumateDarkMode.preflight()` | 首屏前置应用，返回 `{theme, config}` |
-| `DumateDarkMode.version` | 版本号 |
-| `DumateDarkMode.PRESETS` / `.ACCENTS` / `.DEFAULT_CONFIG` | 数据源，可用来渲染你自己的设置页 |
-| `DumateDarkMode.util` | `resolveTheme` / `inWindow` / `contrastRatio` / `hexToRgb` / `pickOnColor` 等纯函数 |
-| `document` 事件 `dmdarkmode:change` | `detail` 为 `{theme, config}` |
-
-```js
-const dm = DumateDarkMode.init();
-document.addEventListener('dmdarkmode:change', (e) => {
-  console.log(e.detail.theme);           // 'light' | 'dark'
-  document.querySelector('meta[name=theme-color]').content =
-    e.detail.theme === 'dark' ? '#191a1d' : '#ffffff';
-});
-```
+存档位置：`app.getPath('userData')/dark-mode.json`。
 
 ---
 
-## 4. 令牌清单
+## 7. 令牌清单
 
-插件在 `<html>` 上写 `data-dm-theme`（`light`/`dark`）、`data-dm-preset`、`data-dm-sidebar`、`data-dm-dim-media`、`data-dm-boost-text`，并定义这些变量：
+插件在 `<html>` 上写 `data-dm-theme`（`light`/`dark`）、`data-dm-preset`、`data-dm-sidebar`、`data-dm-dim-media`、`data-dm-boost-text`，并定义：
 
 | 变量 | 用途 |
 |---|---|
-| `--dm-bg` | 页面底色 |
-| `--dm-bg-sidebar` | 侧栏底色（受「侧栏加深」开关影响） |
-| `--dm-surface` | 卡片 / 气泡 / 面板底色 |
+| `--dm-bg` | 页面底色（窗口底色取同值） |
+| `--dm-bg-sidebar` | 侧栏 / 标题栏底色 |
+| `--dm-surface` | 卡片 / 气泡 / 面板 |
 | `--dm-surface-hover` | 悬停、斑马纹 |
-| `--dm-border` | 分割线与描边（低透明度） |
-| `--dm-fg` | 主文字 |
-| `--dm-fg-muted` | 次要文字、占位符 |
-| `--dm-code-bg` | 代码块、行内代码底色 |
-| `--dm-input-bg` | 输入框、分段控件底色 |
+| `--dm-border` | 分割线与描边 |
+| `--dm-fg` / `--dm-fg-muted` | 主文字 / 次要文字 |
+| `--dm-code-bg` / `--dm-input-bg` | 代码块 / 输入框 |
 | `--dm-shadow` | 阴影 |
-| `--dm-accent` / `--dm-accent-soft` / `--dm-accent-fg` | 强调色、其淡色底、其上的文字色 |
-
-想改配色：要么在插件之后覆盖同名变量，要么直接改 `dark-mode.js` 里的 `CSS` 常量（令牌集中在该字符串前半段）。
+| `--dm-accent` / `--dm-accent-soft` / `--dm-accent-fg` | 强调色与其上的文字色 |
 
 ---
 
-## 5. 宿主改造清单
-
-按这个顺序替换，一次就能彻底深色：
+## 8. 宿主改造清单
 
 | 原来写的 | 换成 |
 |---|---|
 | `background: #fff` | `var(--dm-bg)` 或 `var(--dm-surface)` |
-| `color: #111` | `var(--dm-fg)` |
-| `color: #888` | `var(--dm-fg-muted)` |
+| `color: #111` / `#888` | `var(--dm-fg)` / `var(--dm-fg-muted)` |
 | `border: 1px solid #e5e5e5` | `1px solid var(--dm-border)` |
-| `background: #f5f5f5`（输入框） | `var(--dm-input-bg)` |
-| `box-shadow: 0 4px 12px rgba(0,0,0,.08)` | `var(--dm-shadow)` |
-| `background: #2f6bff`（主按钮） | `var(--dm-accent)`，文字用 `var(--dm-accent-fg)` |
-| 写死 `color-scheme: light` | 删掉，插件会跟着主题切 |
+| 输入框 `background: #f5f5f5` | `var(--dm-input-bg)` |
+| `box-shadow: ...rgba(0,0,0,.08)` | `var(--dm-shadow)` |
+| 主按钮 `background: #2f6bff` | `var(--dm-accent)` + `var(--dm-accent-fg)` |
+| 写死 `color-scheme: light` | 删掉，插件会跟着切 |
 
-漏网的典型位置：`img` 白底、`iframe`、原生 `<select>` 下拉、`<input type=date>` 图标、滚动条。前两个用 `background: var(--dm-surface)`，后三个靠插件写入的 `color-scheme` 交给浏览器处理。
-
----
-
-## 6. 注意事项
-
-**亮度/对比度用的是 CSS filter。** 会对 `adjustTarget`（默认 `body`）加 `filter: brightness() contrast()`，只在非 1 时生效。副作用：`body` 会成为 `position: fixed` 子元素的包含块，并新建合成层。如果你的应用把浮层挂在 `body` 且依赖视口定位，传 `adjustTarget: '#app'` 指到内容容器，或者 `adjustTarget: false` 只用滑杆不起作用（此时建议把这两个滑杆从 UI 里去掉）。
-
-**护眼暖色是遮罩。** 一个 `position: fixed; pointer-events: none` 的层叠在上面做乘法混合，所以面板本身也会被染色 —— 这是刻意的，护眼就该作用于整屏。
-
-**WebView 里可用。** 依赖 `matchMedia`、`localStorage`、`CustomEvent`，iOS WKWebView 与 Android WebView 都支持；`localStorage` 不可用时自动跳过持久化，不报错。
-
-**React / Vue 里**只初始化一次，别放在每次渲染都会跑的副作用里：
-
-```jsx
-useEffect(() => {
-  const dm = DumateDarkMode.init({ mode: 'system', panel: false });
-  const off = dm.subscribe(({ theme }) => setTheme(theme));
-  return () => { off(); dm.destroy(); };
-}, []);
-```
-
-**SSR** 下 `init()` 直接返回 `null`（没有 `document`），首屏主题交给 `preflight()` 或服务端渲染时写好的 `data-dm-theme`。
+容易漏的：`img` 白底、`iframe`、`<select>` 下拉、日期选择弹层、滚动条。前两个换成 `var(--dm-surface)`；后三个靠 `nativeTheme` + `color-scheme` 交给系统画。
 
 ---
 
-## 7. 演示
+## 9. 桌面端专属注意事项
 
-`demo.html` 直接用浏览器打开即可（不需要服务器）。里面是一个模拟搭子客户端：会话栏、对话流、工具调用卡片、代码块、表格、引用折叠，加上「组件体检」页 —— 每个组件都在当前主题下真实渲染，并实时算出 WCAG 对比度与 AA/AAA 判定。切换模式、配色、强调色、滑杆时，两边一起变。
+**亮度/对比度用 `filter`，会和拖拽区打架。** `filter`（以及 `transform`）会打断 `-webkit-app-region: drag`，自定义标题栏会出现「拖不动窗口」。解决办法：`adjustTarget: '#app-body'` 指到内容容器，别作用在含标题栏的 `body` 上；或者 `adjustTarget: false` 关掉滤镜，只用面板里的其它项。
+
+**`setTitleBarOverlay` 只在 Windows 10+ 且窗口用 `titleBarStyle:'hidden'` 时有效**，其它情况调用会抛错——模块里已经 try/catch 掉了，不会崩，但也不会有效果。
+
+**macOS 的交通灯按钮位置不受 `titleBarOverlay` 控制**，靠 `trafficLightPosition`；深色下若要更贴合，可配合 `vibrancy: 'under-window'` 与 `visualEffectState`。
+
+**原生菜单栏（macOS 顶部菜单）跟随系统，不受 `nativeTheme.themeSource` 的 'dark' 强制**——它只认系统外观；这是平台限制，不是 bug。
+
+**多窗口**：`attachWindow` 每个窗口都要调一次；`ddm:changed` 会广播给所有窗口，多窗口不会各走各的。
+
+**托盘图标**要准备深浅两版，切主题时换图；示例里留了位置但没塞图标资源。
 
 ---
 
-## 8. 版本
+## 10. 校验说明
 
-`v1.0.0` · 单文件 · 无构建步骤 · 无第三方依赖
+| 部分 | 验证方式 | 结论 |
+|---|---|---|
+| `dark-mode.js` 纯函数 | 31 条断言（主题解析、跨零点、配置归一、对比度） | 通过 |
+| `dark-mode.js` DOM 行为 | jsdom 加载 `demo.html`，31 项断言（面板、点击、滑杆、定时、订阅、ESC、持久化、destroy） | 通过 |
+| `electron/dark-mode-main.js` | 用替身 app/ipcMain/nativeTheme/BrowserWindow 跑行为测试：themeSource 切换、底色与标题栏取值、落盘、广播、定时模式、与渲染层解析规则一致性 | 通过 |
+| `desktop-bridge.js` | jsdom + 假 bridge：拉存档、防抖回写、远端变化应用且不回环、解绑 | 通过 |
+| 真实 Electron / Tauri 运行时 | 本机无运行时，未跑 | **未验证**：窗口层级、原生菜单、托盘请在你的项目里实测 |
+
+---
+
+## 11. 版本
+
+`v1.1.0` · 零构建 · 无第三方依赖 · Electron 主进程模块仅用 Node 内置 `fs` / `path`

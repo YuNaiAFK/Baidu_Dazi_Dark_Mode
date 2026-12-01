@@ -1,12 +1,12 @@
 /*!
- * dumate-dark-mode v1.0.0
- * 百度搭子风格深色模式插件：主题令牌 + 切换逻辑 + 设置面板
+ * dumate-dark-mode v1.1.0
+ * 桌面客户端深色模式套件（渲染层）：主题令牌 + 切换逻辑 + 设置面板
  * 零依赖 / 单文件 / 原生 JS，可直接 <script> 引入，也可被打包器 import
  */
 (function (global) {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var STORAGE_KEY = 'dumate-dark-mode';
   var EVENT_NAME = 'dmdarkmode:change';
 
