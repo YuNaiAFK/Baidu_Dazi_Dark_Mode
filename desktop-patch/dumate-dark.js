@@ -136,6 +136,7 @@
     var node = el;
     var solid = false;
     var imageBg = false;
+    var jump = 0; /* 最近的不透明底色层离元素几层：<=2 认为「底就是它自己/紧贴的父层」 */
     while (node && node.nodeType === 1) {
       var cs;
       try { cs = getComputedStyle(node); } catch (e) { break; }
@@ -152,6 +153,7 @@
         if (bc[3] >= 0.999) { solid = true; break; }
       }
       node = node.parentElement;
+      jump++;
     }
 
     /* 从最外层往内 over 合成；没有不透明层时按页面默认浅底处理 */
@@ -161,7 +163,7 @@
     }
 
     /* 存「原始合成色」，由调用方按该元素的实际反转层数换算成屏幕色 */
-    var info = { base: base, solid: solid, imageBg: imageBg };
+    var info = { base: base, solid: solid, imageBg: imageBg, jump: jump };
     if (bgCache) bgCache.set(el, info);
     return info;
   }
@@ -415,6 +417,8 @@
       ? (wantLightOnScreen ? INK_LIGHT : INK_DARK)
       : (wantLightOnScreen ? INK_DARK : INK_LIGHT);
     setTextColor(el, target);
+    el.setAttribute('data-dm-ink', (target === INK_DARK) ? 'dark' : 'light');
+    el.setAttribute('data-dm-try', '1');
     diag('paint', el, (wantLightOnScreen ? 'want-light' : 'want-dark') + ' flipped=' + flipped + ' depth=' + d);
   }
 
@@ -440,33 +444,45 @@
     var aEff = fg[3] * opacityChain(el);
     var fgMix = over(screenColor(fg, depth), bgr, aEff);
     var ratio = contrastRatio(fgMix, bgr);
-    var inkDim = relLum(fgMix) < 0.35;
-    /* 底色能不能测：测不出（图片/渐变/浮在图上的文字）就不能用 body 假设
-       去判「可读」，只看当前渲染色暗不暗 */
-    var imgBacked = !bg.solid || !!bg.imageBg || coveredByMedia(el);
+    var inkDim = relLum(fgMix) < 0.42;
 
-    if (!imgBacked) {
-      if (ratio >= 3) {
-        /* 算出「可读」但渲染色明显偏暗：底色被浮层/图片遮住测错了，记下来备查 */
-        if (relLum(fgMix) < 0.45) diag('skip-read', el, 'ratio=' + ratio.toFixed(2) + ' fg=' + relLum(fgMix).toFixed(2));
+    /* 已修过的元素：复测屏幕上到底亮没亮。还暗就翻转极性再写一次，
+       最多 3 次——不依赖我对滤镜层数的推断，靠实测收敛。 */
+    if (el.hasAttribute(FIX_ATTR)) {
+      if (relLum(fgMix) >= 0.42) return;
+      var tried = parseInt(el.getAttribute('data-dm-try') || '1', 10);
+      if (!(tried >= 1)) tried = 1;
+      if (tried >= 3) {
+        diag('giveup', el, 'n=' + tried + ' lum=' + relLum(fgMix).toFixed(2));
         return;
       }
-      /* 底可测时才分极性，且只有底明显偏亮才把字写浅；
-         其余一律写深（屏幕上变亮）。阈值取 0.5，避免把中灰底上的字写浅后反而变暗。 */
+      var lastInk = el.getAttribute('data-dm-ink') || 'dark';
+      var flipTo = (lastInk === 'dark') ? INK_LIGHT : INK_DARK;
+      setTextColor(el, flipTo);
+      el.setAttribute('data-dm-ink', (lastInk === 'dark') ? 'light' : 'dark');
+      el.setAttribute('data-dm-try', String(tried + 1));
+      diag('retry', el, 'n=' + tried + ' from=' + lastInk + ' lum=' + relLum(fgMix).toFixed(2) + ' depth=' + depth);
+      return;
+    }
+
+    /* 底色可不可信：不仅要「摸到不透明层」，还要它紧贴元素（jump<=2）。
+       如果只能一路摸到 body，说明中间可能有绝对定位的图片/浮层盖着，
+       这时按它算出来的对比度会把「暗字压深底」误判成可读。 */
+    var trustBg = bg.solid && bg.jump <= 2 && !bg.imageBg && !coveredByMedia(el);
+
+    if (trustBg) {
+      if (ratio >= 3) return;
+      /* 底显著偏亮才把字写浅，其余一律写深（屏幕上变亮） */
       paint(el, relLum(bgr) < 0.5, depth);
       return;
     }
 
-    /* 底是图片/渐变/被媒体覆盖：已是暗字（深色模式下必然糊在图上）就翻成亮字 */
+    /* 底不可信：屏幕渲染色偏暗就翻亮，不再相信 ratio */
     if (inkDim) {
       paint(el, true, depth);
       return;
     }
-
-    /* 大字号仍看不清的，一律翻亮（标题类元素宁可亮也不要糊在同色底上） */
-    if (fs >= 28 && ratio < 3) {
-      paint(el, true, depth);
-    }
+    if (fs >= 28 && ratio < 3) paint(el, true, depth);
   }
 
   /* ------------------------------------------------------------------ *
