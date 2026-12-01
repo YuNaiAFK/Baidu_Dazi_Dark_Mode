@@ -35,6 +35,11 @@
     'html.dm-dark video,html.dm-dark canvas,html.dm-dark iframe',
     '{filter:invert(1) hue-rotate(180deg)}',
 
+    /* 透明底 + 深色字形的图片/画布（首页那两行大字很可能就是这种素材）：
+       二次反转会把黑字原样保护回黑色，压在深色底上就看不见。
+       判定为文字型素材的，取消二次反转、让它跟随整体反转，黑字才会变亮。 */
+    'html.dm-dark img[data-dm-follow],html.dm-dark canvas[data-dm-follow]{filter:none!important}',
+
     /* 切换按钮本身处在反色层里，反回来保持深色胶囊外观 */
     'html.dm-dark #dumate-dark-toggle{filter:invert(1) hue-rotate(180deg)}'
   ].join('');
@@ -175,6 +180,89 @@
     return false;
   }
 
+  /* ------------------------------------------------------------------ *
+   * 2.5 图片/画布分类：透明底 + 深色字形 ≠ 照片
+   * ------------------------------------------------------------------ */
+
+  var mediaCache = null;
+  var diagRows = [];
+
+  function diag(kind, el, extra) {
+    if (diagRows.length >= 60) return;
+    var cs = null;
+    try { cs = getComputedStyle(el); } catch (e) {}
+    var cls = typeof el.className === 'string' ? el.className : '';
+    diagRows.push({
+      k: kind,
+      t: el.tagName + (el.id ? '#' + el.id : ''),
+      c: cls.slice(0, 70),
+      fs: cs ? cs.fontSize : '',
+      col: cs ? cs.color : '',
+      bgc: cs ? cs.backgroundColor : '',
+      bgi: cs ? String(cs.backgroundImage).slice(0, 46) : '',
+      x: extra || ''
+    });
+  }
+
+  function flushDiag() {
+    try { localStorage.setItem('dm-diag-v6', JSON.stringify(diagRows)); } catch (e) {}
+  }
+
+  function classifyMedia(el) {
+    var tag = el.tagName;
+    if (tag !== 'IMG' && tag !== 'CANVAS') return;
+    if (el.hasAttribute('data-dm-follow')) return;
+    if (mediaCache && mediaCache.has(el)) return;
+
+    var follow = false;
+    var sampled = false;
+    try {
+      var w = tag === 'IMG' ? (el.naturalWidth || 0) : (el.width || 0);
+      var h = tag === 'IMG' ? (el.naturalHeight || 0) : (el.height || 0);
+      if (w >= 8 && h >= 8) {
+        var sw = Math.min(w, 140);
+        var sh = Math.max(1, Math.round(sw * h / w));
+        var cv = document.createElement('canvas');
+        cv.width = sw;
+        cv.height = sh;
+        var cx = cv.getContext('2d');
+        cx.drawImage(el, 0, 0, sw, sh);
+        var px = cx.getImageData(0, 0, sw, sh).data;
+        var tot = 0, trans = 0, lumSum = 0, lumCnt = 0;
+        for (var i = 0; i < px.length; i += 4) {
+          tot++;
+          if (px[i + 3] < 24) { trans++; continue; }
+          lumSum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+          lumCnt++;
+        }
+        if (tot && lumCnt) {
+          sampled = true;
+          /* 四分之一以上透明 + 前景偏深 = 文字/线性图标，不是照片 */
+          if (trans / tot > 0.25 && (lumSum / lumCnt / 255) < 0.5) follow = true;
+        }
+      }
+    } catch (e) {
+      sampled = false;
+    }
+
+    if (!sampled) {
+      /* file:// 图片会污染画布，采样拿不到时用形状兜底：
+         宽而矮（≥2.2:1 且高 ≤220）的素材按文字条幅处理；内联小图同理。 */
+      var cw = el.clientWidth || el.width || 0;
+      var ch = el.clientHeight || el.height || 0;
+      var src = '';
+      try { src = el.getAttribute('src') || ''; } catch (e) {}
+      if (cw >= 160 && ch > 0 && ch <= 220 && (cw / ch) >= 2.2) follow = true;
+      if (!follow && src.indexOf('data:image') === 0 && cw >= 120 && ch > 0 && (cw / ch) >= 1.8) follow = true;
+    }
+
+    if (mediaCache) mediaCache.set(el, follow);
+    if (follow) {
+      el.setAttribute('data-dm-follow', '1');
+      diag('media', el, 'follow=1 sampled=' + sampled + ' ' + (el.clientWidth || 0) + 'x' + (el.clientHeight || 0));
+    }
+  }
+
   function opacityChain(el) {
     var a = 1, node = el;
     while (node && node.nodeType === 1) {
@@ -254,6 +342,7 @@
 
   function inspect(el) {
     var tag = el.tagName;
+    if (tag === 'IMG' || tag === 'CANVAS') { classifyMedia(el); return; }
     if (SKIP_TAGS.test(tag)) return;
     if (el.namespaceURI && el.namespaceURI.indexOf('svg') >= 0) return;
     if (!hasOwnText(el)) return;
@@ -278,12 +367,25 @@
 
     if (!imgBacked) {
       if (ratio >= 3) return;
-      setTextColor(el, relLum(bg.rgb) < 0.35 ? INK_DARK : INK_LIGHT);
+      /* 底可测时才分极性，且只有底明显偏亮才把字写浅；
+         其余一律写深（屏幕上变亮）。阈值取 0.5，避免把中灰底上的字写浅后反而变暗。 */
+      setTextColor(el, relLum(bg.rgb) < 0.5 ? INK_DARK : INK_LIGHT);
+      diag('text-solid', el, 'ratio=' + ratio.toFixed(2) + ' bglum=' + relLum(bg.rgb).toFixed(2));
       return;
     }
 
     /* 底是图片/渐变/被媒体覆盖：已是暗字（深色模式下必然糊在图上）就翻成亮字 */
-    if (inkDim) setTextColor(el, INK_DARK);
+    if (inkDim) {
+      setTextColor(el, INK_DARK);
+      diag('text-img', el, 'ratio=' + ratio.toFixed(2));
+      return;
+    }
+
+    /* 大字号仍看不清的，一律翻亮（标题类元素宁可亮也不要糊在同色底上） */
+    if (fs >= 28 && ratio < 3) {
+      setTextColor(el, INK_DARK);
+      diag('text-big', el, 'ratio=' + ratio.toFixed(2));
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -311,8 +413,10 @@
     if (!document.body) return;
 
     bgCache = new Map();
+    mediaCache = new Map();
+    diagRows = [];
     var els = collectAll(document.body, []);
-    if (!els || !els.length) { bgCache = null; return; }
+    if (!els || !els.length) { bgCache = null; mediaCache = null; return; }
 
     running = true;
     var i = 0;
@@ -328,6 +432,8 @@
       } else {
         running = false;
         bgCache = null;
+        mediaCache = null;
+        flushDiag();
       }
     }
     requestAnimationFrame(step);
