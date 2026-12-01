@@ -249,7 +249,7 @@
       /* 背景是图片/渐变/未知，只能靠两个信号兜底：
          a) 已经渲染成暗字的大字号标题（主页大标题就是这种）
          b) 与假定底色的对比度低到 1.6:1 以下，基本等于糊在一起 */
-      var veryBad = ratio < 1.6;
+      var veryBad = ratio < 2;
       var largeDark = fs >= 22 && relLum(fgMix) < 0.32;
       if (!veryBad && !largeDark) return;
       bgDark = veryBad ? relLum(fgMix) < 0.35 : true;
