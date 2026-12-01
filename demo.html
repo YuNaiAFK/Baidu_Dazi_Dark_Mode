@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-dm-theme="light" data-dm-preset="graphite">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>搭子 · 深色模式插件演示</title>
+<!-- 先加载插件并在首屏绘制前落好主题属性，避免闪白 -->
+<script src="dark-mode.js"></script>
+<script>DumateDarkMode.preflight();</script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    background: var(--dm-bg);
+    color: var(--dm-fg);
+    transition: background .22s ease, color .22s ease;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; }
+
+  .app { display: flex; height: 100vh; overflow: hidden; }
+
+  /* ---------- 侧栏 ---------- */
+  .sidebar {
+    width: 240px; flex: none; display: flex; flex-direction: column;
+    background: var(--dm-bg-sidebar);
+    border-right: 1px solid var(--dm-border);
+    transition: background .22s ease, border-color .22s ease;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 8px;
+    padding: 16px 16px 12px; font-weight: 600; font-size: 15px; letter-spacing: .2px;
+  }
+  .brand .dot {
+    width: 22px; height: 22px; border-radius: 7px; flex: none;
+    background: linear-gradient(135deg, var(--dm-accent), #8b5cf6);
+  }
+  .new-chat {
+    margin: 0 12px 12px; padding: 8px 12px; border-radius: 9px; cursor: pointer;
+    border: 1px dashed var(--dm-border); background: transparent; color: var(--dm-fg);
+    text-align: left; display: flex; align-items: center; gap: 8px;
+  }
+  .new-chat:hover { background: var(--dm-surface-hover); }
+  .new-chat .plus { color: var(--dm-accent); font-weight: 600; }
+  .convos { flex: 1; overflow-y: auto; padding: 0 8px 8px; }
+  .convos .group { font-size: 11px; color: var(--dm-fg-muted); padding: 8px 8px 4px; }
+  .convo {
+    display: flex; align-items: center; gap: 9px; padding: 8px; border-radius: 9px;
+    cursor: pointer; color: var(--dm-fg);
+  }
+  .convo:hover { background: var(--dm-surface-hover); }
+  .convo.active { background: var(--dm-accent-soft); }
+  .convo .ava {
+    width: 24px; height: 24px; border-radius: 7px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 600; color: var(--dm-accent-fg);
+    background: var(--dm-accent);
+  }
+  .convo .convo-body { min-width: 0; }
+  .convo .t { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .convo .s { font-size: 11px; color: var(--dm-fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .user {
+    display: flex; align-items: center; gap: 9px; padding: 12px 14px;
+    border-top: 1px solid var(--dm-border);
+  }
+  .user .me {
+    width: 26px; height: 26px; border-radius: 8px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 600; color: #fff;
+    background: linear-gradient(135deg, #f59e0b, #ec4899);
+  }
+  .user .meta { font-size: 12px; line-height: 1.35; min-width: 0; }
+  .user .meta b { display: block; font-size: 13px; }
+  .user .meta span { color: var(--dm-fg-muted); font-size: 11px; }
+
+  /* ---------- 主区 ---------- */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--dm-bg); }
+  .topbar {
+    display: flex; align-items: center; gap: 12px; padding: 12px 20px;
+    border-bottom: 1px solid var(--dm-border);
+  }
+  .topbar .title { font-weight: 600; font-size: 14px; }
+  .tabs { display: flex; gap: 2px; margin-left: auto; padding: 3px; border-radius: 9px; background: var(--dm-input-bg); }
+  .tabs button {
+    border: 0; background: transparent; color: var(--dm-fg-muted); cursor: pointer;
+    padding: 5px 12px; border-radius: 7px; font-size: 12px;
+  }
+  .tabs button[aria-selected="true"] { background: var(--dm-surface); color: var(--dm-fg); box-shadow: 0 1px 2px rgba(0,0,0,.14); }
+  .ghost-btn {
+    border: 1px solid var(--dm-border); background: var(--dm-surface); color: var(--dm-fg);
+    border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+  }
+  .ghost-btn:hover { background: var(--dm-surface-hover); }
+
+  .view { flex: 1; overflow-y: auto; padding: 22px 24px 28px; display: none; }
+  .view.active { display: block; }
+  .thread { max-width: 760px; margin: 0 auto; }
+
+  .welcome {
+    border: 1px solid var(--dm-border); background: var(--dm-surface); border-radius: 14px;
+    padding: 18px 18px 16px; box-shadow: var(--dm-shadow); margin-bottom: 18px;
+  }
+  .welcome h1 { margin: 0 0 6px; font-size: 17px; }
+  .welcome p { margin: 0 0 12px; color: var(--dm-fg-muted); font-size: 12.5px; }
+  .suggests { display: flex; flex-wrap: wrap; gap: 8px; }
+  .suggest {
+    border: 1px solid var(--dm-border); background: var(--dm-bg); color: var(--dm-fg);
+    border-radius: 999px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+  }
+  .suggest:hover { border-color: var(--dm-accent); color: var(--dm-accent); }
+
+  .msg { display: flex; gap: 10px; margin-bottom: 16px; }
+  .msg .avatar {
+    width: 26px; height: 26px; border-radius: 8px; flex: none; margin-top: 2px;
+    display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 600;
+  }
+  .msg.user { flex-direction: row-reverse; }
+  .msg.user .avatar { background: linear-gradient(135deg, #f59e0b, #ec4899); color: #fff; }
+  .msg.ai .avatar { background: var(--dm-accent); color: var(--dm-accent-fg); }
+  .bubble {
+    border-radius: 12px; padding: 10px 13px; max-width: 88%;
+    border: 1px solid var(--dm-border);
+  }
+  .msg.ai .bubble { background: var(--dm-surface); border-top-left-radius: 4px; }
+  .msg.user .bubble { background: var(--dm-accent-soft); border-color: transparent; border-top-right-radius: 4px; }
+  .bubble h4 { margin: 0 0 6px; font-size: 13.5px; }
+  .bubble ul { margin: 6px 0 0; padding-left: 18px; }
+  .bubble li { margin: 2px 0; }
+  .bubble code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+    background: var(--dm-code-bg); border: 1px solid var(--dm-border);
+    border-radius: 5px; padding: 1px 5px;
+  }
+
+  .tool-card {
+    border: 1px solid var(--dm-border); background: var(--dm-surface); border-radius: 11px;
+    padding: 9px 12px; margin-bottom: 16px; display: flex; align-items: center; gap: 10px; font-size: 12.5px;
+  }
+  .tool-card .ico {
+    width: 24px; height: 24px; border-radius: 7px; flex: none;
+    background: var(--dm-accent-soft); color: var(--dm-accent);
+    display: flex; align-items: center; justify-content: center; font-size: 12px;
+  }
+  .tool-card .st { margin-left: auto; color: #22c55e; font-size: 11.5px; display: flex; align-items: center; gap: 4px; }
+  .tool-card .st::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .code-card { border: 1px solid var(--dm-border); border-radius: 11px; overflow: hidden; margin-bottom: 16px; background: var(--dm-code-bg); }
+  .code-head {
+    display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+    border-bottom: 1px solid var(--dm-border); font-size: 11.5px; color: var(--dm-fg-muted);
+  }
+  .code-head .lang { padding: 1px 7px; border-radius: 5px; background: var(--dm-surface); border: 1px solid var(--dm-border); }
+  .code-head button { margin-left: auto; border: 0; background: transparent; color: var(--dm-fg-muted); cursor: pointer; font-size: 11.5px; }
+  .code-head button:hover { color: var(--dm-accent); }
+  pre { margin: 0; padding: 12px 14px; overflow-x: auto; font-size: 12.5px; line-height: 1.65; }
+  pre code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .tok-key { color: #c084fc; }
+  .tok-str { color: #34d399; }
+  .tok-fn { color: #60a5fa; }
+  .tok-com { color: var(--dm-fg-muted); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-bottom: 8px; }
+  .table-wrap { border: 1px solid var(--dm-border); border-radius: 11px; overflow: hidden; margin-bottom: 16px; background: var(--dm-surface); }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--dm-border); }
+  th { font-weight: 600; font-size: 11.5px; color: var(--dm-fg-muted); text-transform: uppercase; letter-spacing: .4px; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:nth-child(even) { background: var(--dm-surface-hover); }
+
+  details.sources { border: 1px solid var(--dm-border); border-radius: 10px; padding: 9px 12px; font-size: 12.5px; background: var(--dm-surface); }
+  details.sources summary { cursor: pointer; color: var(--dm-fg-muted); }
+  details.sources ul { margin: 8px 0 0; padding-left: 18px; }
+  details.sources a { color: var(--dm-accent); }
+
+  .composer-wrap { padding: 12px 24px 18px; border-top: 1px solid var(--dm-border); background: var(--dm-bg); }
+  .composer {
+    max-width: 760px; margin: 0 auto; border: 1px solid var(--dm-border); border-radius: 14px;
+    background: var(--dm-surface); padding: 10px 12px 8px; box-shadow: var(--dm-shadow);
+  }
+  .composer textarea {
+    width: 100%; border: 0; outline: 0; resize: none; background: transparent; color: var(--dm-fg);
+    font: inherit; min-height: 44px; max-height: 140px;
+  }
+  .composer textarea::placeholder { color: var(--dm-fg-muted); }
+  .composer-bar { display: flex; align-items: center; gap: 8px; }
+  .icon-btn {
+    width: 28px; height: 28px; border-radius: 8px; border: 0; background: transparent;
+    color: var(--dm-fg-muted); cursor: pointer; display: flex; align-items: center; justify-content: center;
+  }
+  .icon-btn:hover { background: var(--dm-surface-hover); color: var(--dm-fg); }
+  .send {
+    margin-left: auto; border: 0; border-radius: 9px; padding: 8px 16px; cursor: pointer;
+    background: var(--dm-accent); color: var(--dm-accent-fg); font-size: 13px; font-weight: 500;
+  }
+  .send:hover { filter: brightness(1.06); }
+  .composer-note { max-width: 760px; margin: 8px auto 0; font-size: 11px; color: var(--dm-fg-muted); text-align: center; }
+
+  /* ---------- 组件体检 ---------- */
+  .checks { max-width: 900px; margin: 0 auto; }
+  .checks-head { margin-bottom: 14px; }
+  .checks-head h2 { margin: 0 0 4px; font-size: 16px; }
+  .checks-head p { margin: 0; font-size: 12.5px; color: var(--dm-fg-muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+  .check {
+    border: 1px solid var(--dm-border); background: var(--dm-surface); border-radius: 12px;
+    padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .check .demo { flex: 1; display: flex; align-items: center; min-height: 40px; flex-wrap: wrap; gap: 8px; }
+  .check .foot { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--dm-border); padding-top: 8px; }
+  .check .label { font-size: 11.5px; color: var(--dm-fg-muted); }
+  .badge {
+    margin-left: auto; font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    font-variant-numeric: tabular-nums; border: 1px solid transparent; white-space: nowrap;
+  }
+  .badge.pass { background: rgba(34,197,94,.14); color: #22c55e; border-color: rgba(34,197,94,.3); }
+  .badge.mid { background: rgba(245,158,11,.14); color: #f59e0b; border-color: rgba(245,158,11,.3); }
+  .badge.fail { background: rgba(239,68,68,.14); color: #ef4444; border-color: rgba(239,68,68,.3); }
+
+  .demo-btn-primary { border: 0; border-radius: 8px; padding: 7px 14px; background: var(--dm-accent); color: var(--dm-accent-fg); cursor: pointer; font-size: 12.5px; }
+  .demo-btn-secondary { border: 1px solid var(--dm-border); border-radius: 8px; padding: 7px 14px; background: var(--dm-surface); color: var(--dm-fg); cursor: pointer; font-size: 12.5px; }
+  .demo-input { border: 1px solid var(--dm-border); border-radius: 8px; padding: 6px 9px; background: var(--dm-input-bg); color: var(--dm-fg); width: 100%; font-size: 12.5px; }
+  .demo-input::placeholder { color: var(--dm-fg-muted); }
+  .demo-switch { width: 38px; height: 22px; border-radius: 999px; background: var(--dm-accent); position: relative; }
+  .demo-switch::after { content: ""; position: absolute; top: 3px; right: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--dm-accent-fg); }
+  .demo-tag { font-size: 11.5px; padding: 2px 9px; border-radius: 999px; background: var(--dm-accent-soft); color: var(--dm-accent); }
+  .demo-tag.neutral { background: var(--dm-input-bg); color: var(--dm-fg-muted); }
+  .demo-alert { border-left: 3px solid var(--dm-accent); background: var(--dm-accent-soft); border-radius: 0 8px 8px 0; padding: 7px 10px; font-size: 12px; width: 100%; }
+  .demo-card { border: 1px solid var(--dm-border); border-radius: 9px; padding: 9px; background: var(--dm-bg); font-size: 12px; width: 100%; }
+  .demo-code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; background: var(--dm-code-bg); border: 1px solid var(--dm-border); border-radius: 8px; padding: 7px 10px; width: 100%; }
+  .demo-empty { width: 100%; text-align: center; padding: 12px; border: 1px dashed var(--dm-border); border-radius: 9px; color: var(--dm-fg-muted); font-size: 12px; }
+  .demo-table { width: 100%; font-size: 12px; }
+  .demo-table td { padding: 5px 8px; border-bottom: 1px solid var(--dm-border); }
+  .demo-table tr:nth-child(even) td { background: var(--dm-surface-hover); }
+
+  @media (max-width: 900px) {
+    .sidebar { width: 62px; }
+    .brand span.name, .new-chat span.txt, .convo .convo-body, .user .meta { display: none; }
+    .brand { justify-content: center; padding: 16px 0 12px; }
+    .new-chat { justify-content: center; margin: 0 8px 12px; padding: 8px; }
+    .convo { justify-content: center; }
+    .user { justify-content: center; padding: 12px 0; }
+    .view { padding: 16px 14px 20px; }
+    .composer-wrap { padding: 10px 12px 14px; }
+    .topbar { padding: 10px 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- 侧栏 -->
+  <aside class="sidebar">
+    <div class="brand"><i class="dot"></i><span class="name">搭子</span></div>
+    <button class="new-chat" type="button"><span class="plus">+</span><span class="txt">新建会话</span></button>
+    <div class="convos">
+      <div class="group">今天</div>
+      <div class="convo active"><i class="ava">深</i><span class="convo-body"><span class="t">深色模式插件</span><span class="s">看看深色下好不好看</span></span></div>
+      <div class="convo"><i class="ava">周</i><span class="convo-body"><span class="t">本周任务排期</span><span class="s">已整理 12 条待办</span></span></div>
+      <div class="convo"><i class="ava">代</i><span class="convo-body"><span class="t">代码评审要点</span><span class="s">3 个风险点</span></span></div>
+      <div class="group">昨天</div>
+      <div class="convo"><i class="ava">文</i><span class="convo-body"><span class="t">文案润色</span><span class="s">活动页标题</span></span></div>
+    </div>
+    <div class="user"><i class="me">我</i><span class="meta"><b>搭子用户</b><span>个人版</span></span></div>
+  </aside>
+
+  <!-- 主区 -->
+  <main class="main">
+    <div class="topbar">
+      <span class="title">深色模式插件</span>
+      <div class="tabs" role="tablist">
+        <button role="tab" aria-selected="true" data-tab="chat">对话</button>
+        <button role="tab" aria-selected="false" data-tab="checks">组件体检</button>
+      </div>
+      <button class="ghost-btn" type="button" id="open-panel">外观</button>
+    </div>
+
+    <!-- 对话 -->
+    <section class="view active" id="view-chat">
+      <div class="thread">
+        <div class="welcome">
+          <h1>今天想聊点什么？</h1>
+          <p>这是接入 dumate-dark-mode 的示例界面，所有颜色都走 <code style="font-family:ui-monospace,Menlo,monospace;font-size:12px">--dm-*</code> 令牌。</p>
+          <div class="suggests">
+            <button class="suggest" type="button">帮我总结这份周报</button>
+            <button class="suggest" type="button">把这段代码改成深色主题</button>
+            <button class="suggest" type="button">排一下今天的待办</button>
+          </div>
+        </div>
+
+        <div class="msg user">
+          <i class="avatar">我</i>
+          <div class="bubble">深色模式插件的配色能不能别那么刺眼？</div>
+        </div>
+
+        <div class="msg ai">
+          <i class="avatar">搭</i>
+          <div class="bubble">
+            <h4>可以，三处调整就能解决</h4>
+            <ul>
+              <li>背景别用纯黑，<code>#191a1d</code> 这类石墨灰更柔和</li>
+              <li>正文不用 <code>#fff</code>，降到 <code>#e8e8ee</code></li>
+              <li>边框用低透明度白，避免出现硬边线</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="tool-card">
+          <i class="ico">▤</i>
+          <span>读取文件 · theme-tokens.json</span>
+          <span class="st">已完成</span>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head"><span class="lang">js</span><span>dark-mode.js</span><button type="button" data-copy>复制</button></div>
+          <pre><code><span class="tok-com">// 只改 mode，界面立刻跟着变</span>
+<span class="tok-key">const</span> dm = <span class="tok-fn">DumateDarkMode</span>.init({
+  mode: <span class="tok-str">'system'</span>,
+  preset: <span class="tok-str">'graphite'</span>,
+  accent: <span class="tok-str">'blue'</span>
+});
+dm.<span class="tok-fn">setPreset</span>(<span class="tok-str">'midnight'</span>);</code></pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>场景</th><th>浅色对比度</th><th>深色对比度</th></tr></thead>
+            <tbody>
+              <tr><td>正文</td><td>15.8:1</td><td>13.4:1</td></tr>
+              <tr><td>次要文字</td><td>5.6:1</td><td>6.1:1</td></tr>
+              <tr><td>强调按钮</td><td>4.8:1</td><td>4.8:1</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <details class="sources">
+          <summary>引用来源（2）</summary>
+          <ul>
+            <li><a href="#">WCAG 2.2 Contrast (Minimum)</a> — 正文 4.5:1，大字号 3:1</li>
+            <li><a href="#">Material Design · Dark theme</a> — 深色表面建议用高度叠加而非纯黑</li>
+          </ul>
+        </details>
+      </div>
+    </section>
+
+    <!-- 组件体检 -->
+    <section class="view" id="view-checks">
+      <div class="checks">
+        <div class="checks-head">
+          <h2>组件体检</h2>
+          <p>每个组件都在当前主题下真实渲染，右侧是自动算出的 WCAG 对比度（≥4.5:1 达标 AA，≥7:1 达标 AAA）。切换模式或预设会实时刷新。</p>
+        </div>
+        <div class="grid" id="check-grid"></div>
+      </div>
+    </section>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <div class="composer-bar">
+          <button class="icon-btn" type="button" title="附件">＋</button>
+          <button class="icon-btn" type="button" title="工具">⚙</button>
+          <button class="send" type="button" id="send">发送</button>
+        </div>
+      </div>
+      <div class="composer-note">演示界面 · 点击右上角「外观」或右下角按钮调节深色模式</div>
+    </div>
+  </main>
+</div>
+
+<script>
+(function () {
+  var dm = DumateDarkMode.init({
+    mode: 'system',
+    preset: 'graphite',
+    accent: 'blue',
+    brightness: 1,
+    contrast: 1,
+    warmth: 0,
+    schedule: { start: '19:00', end: '07:00' },
+    sidebarDeep: true,
+    dimMedia: true,
+    boostText: true,
+    panel: true
+  });
+
+  document.getElementById('open-panel').addEventListener('click', function () {
+    dm.openPanel();
+  });
+
+  /* ---------------- tab 切换 ---------------- */
+  var tabs = document.querySelectorAll('[data-tab]');
+  for (var i = 0; i < tabs.length; i++) {
+    tabs[i].addEventListener('click', function () {
+      var name = this.getAttribute('data-tab');
+      for (var j = 0; j < tabs.length; j++) {
+        tabs[j].setAttribute('aria-selected', tabs[j] === this ? 'true' : 'false');
+      }
+      document.getElementById('view-chat').classList.toggle('active', name === 'chat');
+      document.getElementById('view-checks').classList.toggle('active', name === 'checks');
+      if (name === 'checks') refreshChecks();
+    });
+  }
+
+  /* ---------------- 组件体检 ---------------- */
+  var CHECKS = [
+    { label: '主要按钮', fg: 'accent-fg', bg: 'accent', html: '<button class="demo-btn-primary" type="button">确认发送</button>' },
+    { label: '次要按钮', fg: 'fg', bg: 'surface', html: '<button class="demo-btn-secondary" type="button">取消</button>' },
+    { label: '输入框', fg: 'fg', bg: 'input-bg', html: '<input class="demo-input" placeholder="请输入内容">' },
+    { label: '开关', fg: 'accent-fg', bg: 'accent', html: '<span class="demo-switch"></span>' },
+    { label: '标签', fg: 'accent', bg: 'accent-soft-solid', html: '<span class="demo-tag">进行中</span> <span class="demo-tag neutral">已归档</span>' },
+    { label: '提示条', fg: 'fg', bg: 'accent-soft-solid', html: '<div class="demo-alert">已为你切换到深色模式，设置已保存。</div>' },
+    { label: '卡片', fg: 'fg', bg: 'bg', html: '<div class="demo-card"><b>本周待办</b><br>12 条 · 已完成 7 条</div>' },
+    { label: '代码块', fg: 'fg', bg: 'code-bg', html: '<div class="demo-code">const theme = "dark";</div>' },
+    { label: '斑马纹表格', fg: 'fg', bg: 'surface-hover', html: '<table class="demo-table"><tr><td>标题</td><td>状态</td></tr><tr><td>深色模式</td><td>完成</td></tr></table>' },
+    { label: '空状态', fg: 'fg-muted', bg: 'bg', html: '<div class="demo-empty">这里还没有内容</div>' }
+  ];
+
+  function token(name) {
+    var v = getComputedStyle(document.documentElement).getPropertyValue('--dm-' + name).trim();
+    if (name === 'accent-soft-solid') {
+      var bg = getComputedStyle(document.documentElement).getPropertyValue('--dm-bg').trim();
+      var accent = getComputedStyle(document.documentElement).getPropertyValue('--dm-accent').trim();
+      return mixHex(accent, bg, 0.16);
+    }
+    return v;
+  }
+
+  function mixHex(fgHex, bgHex, alpha) {
+    var a = DumateDarkMode.util.hexToRgb(fgHex);
+    var b = DumateDarkMode.util.hexToRgb(bgHex);
+    if (!a || !b) return fgHex;
+    var r = Math.round(a.r * alpha + b.r * (1 - alpha));
+    var g = Math.round(a.g * alpha + b.g * (1 - alpha));
+    var bl = Math.round(a.b * alpha + b.b * (1 - alpha));
+    return 'rgb(' + r + ',' + g + ',' + bl + ')';
+  }
+
+  var grid = document.getElementById('check-grid');
+  CHECKS.forEach(function (c) {
+    var el = document.createElement('div');
+    el.className = 'check';
+    el.innerHTML = '<div class="demo">' + c.html + '</div>' +
+      '<div class="foot"><span class="label">' + c.label + '</span><span class="badge" data-fg="' + c.fg + '" data-bg="' + c.bg + '"></span></div>';
+    grid.appendChild(el);
+  });
+
+  function refreshChecks() {
+    var badges = document.querySelectorAll('.badge');
+    for (var i = 0; i < badges.length; i++) {
+      var fg = token(badges[i].getAttribute('data-fg'));
+      var bg = token(badges[i].getAttribute('data-bg'));
+      var ratio = DumateDarkMode.util.contrastRatio(fg, bg);
+      var cls = ratio >= 7 ? 'pass' : ratio >= 4.5 ? 'pass' : ratio >= 3 ? 'mid' : 'fail';
+      var grade = ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : ratio >= 3 ? 'AA 大字' : '未达标';
+      badges[i].textContent = ratio.toFixed(1) + ':1 · ' + grade;
+      badges[i].className = 'badge ' + cls;
+      badges[i].title = '前景 ' + fg + ' / 背景 ' + bg;
+    }
+    var codeCard = document.querySelector('.code-head .lang');
+    if (codeCard) codeCard.title = '当前主题：' + dm.getTheme();
+  }
+
+  dm.subscribe(function () { refreshChecks(); });
+  refreshChecks();
+
+  /* ---------------- 简单交互 ---------------- */
+  var input = document.getElementById('input');
+  var thread = document.querySelector('.thread');
+
+  document.querySelectorAll('.suggest').forEach(function (b) {
+    b.addEventListener('click', function () {
+      input.value = this.textContent;
+      input.focus();
+    });
+  });
+
+  function send() {
+    var text = input.value.trim();
+    if (!text) return;
+    var m = document.createElement('div');
+    m.className = 'msg user';
+    m.innerHTML = '<i class="avatar">我</i><div class="bubble"></div>';
+    m.querySelector('.bubble').textContent = text;
+    thread.appendChild(m);
+    input.value = '';
+    m.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    setTimeout(function () {
+      var r = document.createElement('div');
+      r.className = 'msg ai';
+      r.innerHTML = '<i class="avatar">搭</i><div class="bubble">收到，这只是演示界面 —— 真正生效的是右下角那个深色模式面板。</div>';
+      thread.appendChild(r);
+      r.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 500);
+  }
+
+  document.getElementById('send').addEventListener('click', send);
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+
+  document.querySelector('[data-copy]').addEventListener('click', function () {
+    try {
+      navigator.clipboard.writeText(document.querySelector('.code-card pre').textContent);
+      this.textContent = '已复制';
+      var btn = this;
+      setTimeout(function () { btn.textContent = '复制'; }, 1400);
+    } catch (e) {}
+  });
+
+  window.dm = dm;
+})();
+</script>
+</body>
+</html>
