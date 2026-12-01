@@ -231,6 +231,21 @@ IPC 通道：`ddm:get`（invoke）、`ddm:set`（send）、`ddm:toggle`（invoke
 
 ---
 
-## 11. 版本
+## 12. 已安装客户端的注入方案（desktop-patch/）
 
-`v1.1.0` · 零构建 · 无第三方依赖 · Electron 主进程模块仅用 Node 内置 `fs` / `path`
+上面讲的是**有源码、能改构建**的接入方式。如果客户端已经装在用户机器上、拿不到源码
+（例如百度搭子 DuMate 1.0.100 / Electron 43.1.1），`desktop-patch/` 提供了另一条路：
+
+- **等长补丁**：只改 `app.asar` 内 `frontend/index.html` 的内容，字节数 / 偏移 / 头部 JSON / 总大小全不变，不重打包 105 MB。
+- **外部注入脚本**：`dumate-dark.js` 放在 `resources/` 下（asar 外），改它不需要重打 asar，覆盖文件重启即可。
+- **运行时对比度自愈**：目标客户端没有设计令牌层（`--var` 为 0，硬编码 `#fff` 372 处），
+  只能整屏 `filter: invert(1) hue-rotate(180deg)`；随之而来的"白字变黑字看不见"，
+  由脚本实测每个文字节点的渲染色与底色、按 WCAG 算对比度后就地修正，而不是靠写死颜色去猜。
+
+详见 [`desktop-patch/README.md`](desktop-patch/README.md)。
+
+---
+
+## 13. 版本
+
+`v1.2.0` · 零构建 · 无第三方依赖 · Electron 主进程模块仅用 Node 内置 `fs` / `path`

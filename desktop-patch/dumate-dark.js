@@ -1,0 +1,393 @@
+/* dumate-dark · 入口 HTML 引用的独立脚本（v4）
+ *
+ * 为什么有 v4：
+ *   v1~v3 都在靠「写死的 CSS 颜色」猜，结果是整页被 filter:invert(1) 反色后，
+ *   原本的白/亮色文字变成黑色看不见；而写进 CSS 的亮色又被反转成黑，越改越黑。
+ *   客户端界面没有设计令牌层（--var 全无，颜色 372 处硬编码 #fff），
+ *   靠选择器逐个点名既不可维护，也覆盖不到运行时才渲染出来的未知 DOM。
+ *
+ * v4 的做法：不再猜「怎么才能看清」，改成运行时测量 + 自动纠正：
+ *   1) 继续用 body 级 invert 反色把整套浅色 UI 变深（背景/图片/阴影一次到位）；
+ *   2) 新增扫描器：对每个有文字的节点，算出「反色之后屏幕上真正的渲染色」
+ *      （含 hue-rotate 矩阵、颜色 alpha、祖先链 opacity 累积），用 WCAG 公式
+ *      算对比度；低于 3:1 就地把前景改成正确极性。
+ *      注意：CSS 里写的是「原始色」，所以要让屏幕上变亮，代码里反而要设深色。
+ *   3) 背景是图片/渐变（无法测量）时，只对大字号标题兜底：当前已经渲染成
+ *      暗字压暗底的，直接改成亮字。
+ *   4) 定时 + MutationObserver 增量复测，覆盖 SPA 异步渲染的内容。
+ *   5) 切到浅色时把注入的 inline 样式全部还原，不留痕迹。
+ */
+(function () {
+  var KEY = 'dumate-dark';
+  var FIX_ATTR = 'data-dm-fix';
+
+  var CSS = [
+    'html.dm-dark{background:#101216!important;color-scheme:dark}',
+    'html.dm-dark body{background:#101216!important;min-height:100vh;',
+    'filter:invert(1) hue-rotate(180deg) contrast(.98) brightness(.99)}',
+
+    /* 位图/视频/画布/内嵌页再反一次：负负得正，照片保持原色；SVG 豁免 */
+    'html.dm-dark img:not([src*=".svg"]):not([src^="data:image/svg"]),',
+    'html.dm-dark video,html.dm-dark canvas,html.dm-dark iframe',
+    '{filter:invert(1) hue-rotate(180deg)}',
+
+    /* 切换按钮本身处在反色层里，反回来保持深色胶囊外观 */
+    'html.dm-dark #dumate-dark-toggle{filter:invert(1) hue-rotate(180deg)}'
+  ].join('');
+
+  if (window.__dumateDarkReady) return;
+  window.__dumateDarkReady = true;
+
+  /* ------------------------------------------------------------------ *
+   * 1. 颜色与滤镜数学：把「原始声明色」换算成屏幕上的真实渲染色
+   * ------------------------------------------------------------------ */
+
+  function parseColor(str) {
+    if (!str) return null;
+    var s = String(str).trim();
+    if (!s) return null;
+    if (s === 'transparent') return [0, 0, 0, 0];
+    var m = /^rgba?\(([^)]+)\)$/i.exec(s);
+    if (!m) return null;
+    var p = m[1].split(/[\s,\/]+/);
+    if (p.length < 3) return null;
+    var r = parseFloat(p[0]), g = parseFloat(p[1]), b = parseFloat(p[2]);
+    var a = p.length > 3 ? parseFloat(p[3]) : 1;
+    if (isNaN(r) || isNaN(g) || isNaN(b)) return null;
+    if (isNaN(a)) a = 1;
+    return [r, g, b, a];
+  }
+
+  function clamp(v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+  /* hue-rotate(180deg) 的 CSS filter 矩阵 */
+  var HUE_COS = Math.cos(Math.PI);
+  var HUE_SIN = Math.sin(Math.PI);
+  var HUE = [
+    [0.213 + HUE_COS * 0.787 - HUE_SIN * 0.213, 0.715 - HUE_COS * 0.715 - HUE_SIN * 0.715, 0.072 - HUE_COS * 0.072 + HUE_SIN * 0.928],
+    [0.213 - HUE_COS * 0.213 + HUE_SIN * 0.143, 0.715 + HUE_COS * 0.285 + HUE_SIN * 0.140, 0.072 - HUE_COS * 0.072 - HUE_SIN * 0.283],
+    [0.213 - HUE_COS * 0.213 - HUE_SIN * 0.787, 0.715 - HUE_COS * 0.715 + HUE_SIN * 0.715, 0.072 + HUE_COS * 0.928 + HUE_SIN * 0.072]
+  ];
+
+  /* invert(1) 之后再过 hue-rotate(180deg)，即屏幕实际渲染色 */
+  function render(c) {
+    var r = 255 - c[0], g = 255 - c[1], b = 255 - c[2];
+    return [
+      clamp(HUE[0][0] * r + HUE[0][1] * g + HUE[0][2] * b),
+      clamp(HUE[1][0] * r + HUE[1][1] * g + HUE[1][2] * b),
+      clamp(HUE[2][0] * r + HUE[2][1] * g + HUE[2][2] * b)
+    ];
+  }
+
+  function relLum(c) {
+    var v = [c[0] / 255, c[1] / 255, c[2] / 255];
+    for (var i = 0; i < 3; i++) {
+      v[i] = v[i] <= 0.03928 ? v[i] / 12.92 : Math.pow((v[i] + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  }
+
+  function contrastRatio(a, b) {
+    var l1 = relLum(a), l2 = relLum(b);
+    if (l1 < l2) { var t = l1; l1 = l2; l2 = t; }
+    return (l1 + 0.05) / (l2 + 0.05);
+  }
+
+  function over(fg, bg, alpha) {
+    var a = alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha);
+    return [
+      bg[0] * (1 - a) + fg[0] * a,
+      bg[1] * (1 - a) + fg[1] * a,
+      bg[2] * (1 - a) + fg[2] * a
+    ];
+  }
+
+  function css(c) {
+    return 'rgb(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ')';
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 2. 背景 / 透明度回溯
+   * ------------------------------------------------------------------ */
+
+  var bgCache = null; /* 每轮重建：Map<Element, {rgb, solid}> */
+
+  function bgInfoOf(el) {
+    if (bgCache && bgCache.has(el)) return bgCache.get(el);
+
+    var layers = [];
+    var node = el;
+    var solid = false;
+    while (node && node.nodeType === 1) {
+      var cs;
+      try { cs = getComputedStyle(node); } catch (e) { break; }
+      /* 祖先有 background-image / 渐变时，真实底色无法用颜色值推断，
+         后面的层都不再可信，标记为非固底处理后交给兜底分支 */
+      var bi = cs.backgroundImage;
+      if (bi && bi !== 'none' && bi.indexOf('url(') >= 0) { break; }
+      var bc = parseColor(cs.backgroundColor);
+      if (bc && bc[3] > 0.001) {
+        layers.push(bc);
+        if (bc[3] >= 0.999) { solid = true; break; }
+      }
+      node = node.parentElement;
+    }
+
+    /* 从最外层往内 over 合成；没有不透明层时按页面默认浅底处理 */
+    var base = [255, 255, 255];
+    for (var i = layers.length - 1; i >= 0; i--) {
+      base = over(layers[i], base, layers[i][3]);
+    }
+
+    var info = { rgb: render(base), solid: solid };
+    if (bgCache) bgCache.set(el, info);
+    return info;
+  }
+
+  function opacityChain(el) {
+    var a = 1, node = el;
+    while (node && node.nodeType === 1) {
+      var cs;
+      try { cs = getComputedStyle(node); } catch (e) { break; }
+      var o = parseFloat(cs.opacity);
+      if (!isNaN(o) && o < 1) a *= o;
+      if (a < 0.05) return 0.05;
+      node = node.parentElement;
+    }
+    return a;
+  }
+
+  function hasOwnText(el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim()) return true;
+    }
+    return false;
+  }
+
+  /* 渐变文字（background-clip:text）改 color 无效，跳过 */
+  function isGradientText(cs) {
+    var tf;
+    try { tf = cs.webkitTextFillColor || cs.getPropertyValue('-webkit-text-fill-color'); } catch (e) { return false; }
+    var c = parseColor(tf);
+    return !!c && c[3] < 0.2;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 3. 就地修正
+   * ------------------------------------------------------------------ */
+
+  var SKIP_TAGS = /^(script|style|noscript|title|svg|path|g|circle|rect|line|polygon|polyline|use|defs|clippath|stop|filter|lineargradient|radialgradient|text|tspan)$/i;
+
+  function rememberStyle(el) {
+    if (el.__dmPrev) return el.__dmPrev;
+    var prev = {
+      color: el.style.getPropertyValue('color'),
+      colorPrio: el.style.getPropertyPriority('color'),
+      tf: el.style.getPropertyValue('-webkit-text-fill-color'),
+      tfPrio: el.style.getPropertyPriority('-webkit-text-fill-color')
+    };
+    try { Object.defineProperty(el, '__dmPrev', { value: prev, configurable: true, writable: true }); }
+    catch (e) { el.__dmPrev = prev; }
+    return prev;
+  }
+
+  function setTextColor(el, rgb) {
+    rememberStyle(el);
+    var v = css(rgb);
+    el.style.setProperty('color', v, 'important');
+    el.style.setProperty('-webkit-text-fill-color', v, 'important');
+    el.setAttribute(FIX_ATTR, '1');
+  }
+
+  function restoreAll() {
+    var list = document.querySelectorAll('[' + FIX_ATTR + ']');
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      var prev = el.__dmPrev;
+      if (prev) {
+        if (prev.color) el.style.setProperty('color', prev.color, prev.colorPrio);
+        else el.style.removeProperty('color');
+        if (prev.tf) el.style.setProperty('-webkit-text-fill-color', prev.tf, prev.tfPrio);
+        else el.style.removeProperty('-webkit-text-fill-color');
+      } else {
+        el.style.removeProperty('color');
+        el.style.removeProperty('-webkit-text-fill-color');
+      }
+      el.removeAttribute(FIX_ATTR);
+    }
+  }
+
+  /* 屏幕上要亮字 → 原始色写深；屏幕上要深字 → 原始色写浅 */
+  var INK_DARK = [14, 17, 22];
+  var INK_LIGHT = [242, 244, 247];
+
+  function inspect(el) {
+    var tag = el.tagName;
+    if (SKIP_TAGS.test(tag)) return;
+    if (el.namespaceURI && el.namespaceURI.indexOf('svg') >= 0) return;
+    if (!hasOwnText(el)) return;
+
+    var cs;
+    try { cs = getComputedStyle(el); } catch (e) { return; }
+    if (cs.visibility === 'hidden' || cs.display === 'none') return;
+    if (isGradientText(cs)) return;
+
+    var fg = parseColor(cs.color);
+    if (!fg) return;
+
+    var fs = parseFloat(cs.fontSize) || 14;
+    var bg = bgInfoOf(el);
+    var aEff = fg[3] * opacityChain(el);
+    var fgR = render(fg);
+    var fgMix = over(fgR, bg.rgb, aEff);
+    var ratio = contrastRatio(fgMix, bg.rgb);
+    var bgDark = relLum(bg.rgb) < 0.35;
+
+    if (bg.solid) {
+      if (ratio >= 3) return;
+    } else {
+      /* 背景是图片/渐变/未知，只能靠两个信号兜底：
+         a) 已经渲染成暗字的大字号标题（主页大标题就是这种）
+         b) 与假定底色的对比度低到 1.6:1 以下，基本等于糊在一起 */
+      var veryBad = ratio < 1.6;
+      var largeDark = fs >= 22 && relLum(fgMix) < 0.32;
+      if (!veryBad && !largeDark) return;
+      bgDark = veryBad ? relLum(fgMix) < 0.35 : true;
+    }
+
+    setTextColor(el, bgDark ? INK_DARK : INK_LIGHT);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 4. 调度：分片扫描，不卡界面
+   * ------------------------------------------------------------------ */
+
+  var timer = null;
+  var running = false;
+
+  function runPass() {
+    if (running) return;
+    if (!document.documentElement.classList.contains('dm-dark')) return;
+    if (!document.body) return;
+
+    bgCache = new Map();
+    var els = document.body.querySelectorAll('*');
+    if (!els.length) { bgCache = null; return; }
+
+    running = true;
+    var i = 0;
+    var CHUNK = 260;
+
+    function step() {
+      var end = Math.min(i + CHUNK, els.length);
+      for (; i < end; i++) {
+        try { inspect(els[i]); } catch (e) { /* 单节点异常不影响整轮 */ }
+      }
+      if (i < els.length) {
+        requestAnimationFrame(step);
+      } else {
+        running = false;
+        bgCache = null;
+      }
+    }
+    requestAnimationFrame(step);
+  }
+
+  function queue(delay) {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () { timer = null; runPass(); }, delay || 300);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 5. 开关 / 注入
+   * ------------------------------------------------------------------ */
+
+  function readMode() {
+    try { return localStorage.getItem(KEY) || 'dark'; } catch (e) { return 'dark'; }
+  }
+
+  function ensureStyle() {
+    var s = document.getElementById('dumate-dark-cover');
+    if (!s) {
+      s = document.createElement('style');
+      s.id = 'dumate-dark-cover';
+      (document.head || document.documentElement).appendChild(s);
+    }
+    if (s.textContent !== CSS) s.textContent = CSS;
+  }
+
+  var btn = null;
+  var observer = null;
+
+  function apply() {
+    var on = readMode() !== 'light';
+    document.documentElement.classList.toggle('dm-dark', on);
+    ensureStyle();
+    if (btn) {
+      btn.textContent = on ? '\u2600' : '\u263e';
+      btn.title = on ? '当前：深色（点击切浅色）' : '当前：浅色（点击切深色）';
+    }
+    if (on) {
+      queue(60);
+      setTimeout(function () { queue(0); }, 400);
+      setTimeout(function () { queue(0); }, 1200);
+      setTimeout(function () { queue(0); }, 2600);
+    } else {
+      restoreAll();
+    }
+  }
+
+  function watch() {
+    if (!document.body || observer || !window.MutationObserver) return;
+    observer = new MutationObserver(function (records) {
+      if (!document.documentElement.classList.contains('dm-dark')) return;
+      for (var i = 0; i < records.length; i++) {
+        var t = records[i].target;
+        if (t && t.nodeType === 1 && t.closest && t.closest('#dumate-dark-toggle')) continue;
+        queue(320);
+        return;
+      }
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden']
+    });
+  }
+
+  function boot() {
+    apply();
+    if (!document.body) return;
+
+    btn = document.createElement('button');
+    btn.id = 'dumate-dark-toggle';
+    btn.type = 'button';
+    btn.setAttribute('aria-label', '切换深色模式');
+    btn.textContent = '\u2600';
+    btn.style.cssText = [
+      'position:fixed', 'right:14px', 'bottom:14px', 'z-index:2147483647',
+      'width:34px', 'height:34px', 'border-radius:50%', 'padding:0',
+      'border:1px solid rgba(255,255,255,.2)',
+      'background:rgba(24,26,32,.72)', 'color:#e6e6ee',
+      'font-size:14px', 'line-height:1', 'cursor:pointer',
+      'box-shadow:0 4px 14px rgba(0,0,0,.35)'
+    ].join(';');
+    btn.onclick = function () {
+      var on = document.documentElement.classList.contains('dm-dark');
+      try { localStorage.setItem(KEY, on ? 'light' : 'dark'); } catch (e) {}
+      apply();
+    };
+    document.body.appendChild(btn);
+    apply();
+    watch();
+    window.addEventListener('load', function () { queue(200); });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+})();
