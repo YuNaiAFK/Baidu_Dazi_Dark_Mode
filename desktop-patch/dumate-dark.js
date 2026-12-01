@@ -23,7 +23,11 @@
 
   var CSS = [
     'html.dm-dark{background:#101216!important;color-scheme:dark}',
-    'html.dm-dark body{background:#101216!important;min-height:100vh;',
+    /* body 底色必须是「反色后=纯黑」的白色：html 那层不在滤镜里，负责窗口底色；
+       body 这层在滤镜里，写 #fff 才会被反转成 #000。之前写 #101216，反转成
+       #efede9 浅色，视觉上页面底层发白，更糟的是让下方的对比度测量把
+       「页面底层」当成浅色，于是把压在深色大图上的黑字判定为「可读」而跳过修正。 */
+    'html.dm-dark body{background:#ffffff!important;min-height:100vh;',
     'filter:invert(1) hue-rotate(180deg) contrast(.98) brightness(.99)}',
 
     /* 位图/视频/画布/内嵌页再反一次：负负得正，照片保持原色；SVG 豁免 */
@@ -118,13 +122,17 @@
     var layers = [];
     var node = el;
     var solid = false;
+    var imageBg = false;
     while (node && node.nodeType === 1) {
       var cs;
       try { cs = getComputedStyle(node); } catch (e) { break; }
       /* 祖先有 background-image / 渐变时，真实底色无法用颜色值推断，
          后面的层都不再可信，标记为非固底处理后交给兜底分支 */
       var bi = cs.backgroundImage;
-      if (bi && bi !== 'none' && bi.indexOf('url(') >= 0) { break; }
+      if (bi && bi !== 'none' && (bi.indexOf('url(') >= 0 || bi.indexOf('gradient') >= 0)) {
+        imageBg = true;
+        break;
+      }
       var bc = parseColor(cs.backgroundColor);
       if (bc && bc[3] > 0.001) {
         layers.push(bc);
@@ -139,9 +147,32 @@
       base = over(layers[i], base, layers[i][3]);
     }
 
-    var info = { rgb: render(base), solid: solid };
+    var info = { rgb: render(base), solid: solid, imageBg: imageBg };
     if (bgCache) bgCache.set(el, info);
     return info;
+  }
+
+  /* 文字浮在一张大图上（首页大标题就是这种）：祖先链上摸不到任何底色，
+     只能摸到 body，于是会被误判成「浅底可读」。这里补一层结构判断。 */
+  function coveredByMedia(el) {
+    var box = el.parentElement;
+    var hops = 0;
+    while (box && hops < 2) {
+      var kids = box.children;
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (k === el) continue;
+        var t = k.tagName;
+        if (t !== 'IMG' && t !== 'VIDEO' && t !== 'CANVAS' && t !== 'PICTURE') continue;
+        var cs;
+        try { cs = getComputedStyle(k); } catch (e) { continue; }
+        var pos = cs.position;
+        if (pos === 'absolute' || pos === 'fixed' || pos === 'sticky') return true;
+      }
+      box = box.parentElement;
+      hops++;
+    }
+    return false;
   }
 
   function opacityChain(el) {
@@ -238,24 +269,21 @@
     var fs = parseFloat(cs.fontSize) || 14;
     var bg = bgInfoOf(el);
     var aEff = fg[3] * opacityChain(el);
-    var fgR = render(fg);
-    var fgMix = over(fgR, bg.rgb, aEff);
+    var fgMix = over(render(fg), bg.rgb, aEff);
     var ratio = contrastRatio(fgMix, bg.rgb);
-    var bgDark = relLum(bg.rgb) < 0.35;
+    var inkDim = relLum(fgMix) < 0.35;
+    /* 底色能不能测：测不出（图片/渐变/浮在图上的文字）就不能用 body 假设
+       去判「可读」，只看当前渲染色暗不暗 */
+    var imgBacked = !bg.solid || !!bg.imageBg || coveredByMedia(el);
 
-    if (bg.solid) {
+    if (!imgBacked) {
       if (ratio >= 3) return;
-    } else {
-      /* 背景是图片/渐变/未知，只能靠两个信号兜底：
-         a) 已经渲染成暗字的大字号标题（主页大标题就是这种）
-         b) 与假定底色的对比度低到 1.6:1 以下，基本等于糊在一起 */
-      var veryBad = ratio < 2;
-      var largeDark = fs >= 22 && relLum(fgMix) < 0.32;
-      if (!veryBad && !largeDark) return;
-      bgDark = veryBad ? relLum(fgMix) < 0.35 : true;
+      setTextColor(el, relLum(bg.rgb) < 0.35 ? INK_DARK : INK_LIGHT);
+      return;
     }
 
-    setTextColor(el, bgDark ? INK_DARK : INK_LIGHT);
+    /* 底是图片/渐变/被媒体覆盖：已是暗字（深色模式下必然糊在图上）就翻成亮字 */
+    if (inkDim) setTextColor(el, INK_DARK);
   }
 
   /* ------------------------------------------------------------------ *
@@ -265,14 +293,26 @@
   var timer = null;
   var running = false;
 
+  /* 收集节点：连 Shadow DOM 一起走（组件库把内容放进影子根时 querySelectorAll 看不到） */
+  function collectAll(root, out) {
+    var list = root.querySelectorAll('*');
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      out.push(n);
+      if (n.shadowRoot) collectAll(n.shadowRoot, out);
+      if (out.length >= 20000) return out;
+    }
+    return out;
+  }
+
   function runPass() {
     if (running) return;
     if (!document.documentElement.classList.contains('dm-dark')) return;
     if (!document.body) return;
 
     bgCache = new Map();
-    var els = document.body.querySelectorAll('*');
-    if (!els.length) { bgCache = null; return; }
+    var els = collectAll(document.body, []);
+    if (!els || !els.length) { bgCache = null; return; }
 
     running = true;
     var i = 0;
